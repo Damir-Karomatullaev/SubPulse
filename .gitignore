@@ -1,0 +1,56 @@
+# Databases & local user data
+*.db
+*.db-wal
+*.db-shm
+*.db.bak
+*.db.bak-*
+*.sqlite
+*.sqlite3
+*.sqlite3-wal
+*.sqlite3-shm
+backend/data/
+
+# Python
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+*.egg-info/
+
+# Node / Frontend
+node_modules/
+frontend/node_modules/
+frontend/dist/
+dist/
+build/
+.vite/
+*.tsbuildinfo
+
+# macOS app bundles, builds & installers
+*.app/
+*.app
+*.dmg
+packaging/build/
+packaging/dist/
+packaging/SubPulse.iconset/
+.pyinstaller-cache/
+
+# Environment & secrets
+.env
+.env.*
+!.env.example
+
+# Logs & temp files
+*.log
+*.tmp
+*.bak
+
+# macOS & editor clutter
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+.vscode/
+.idea/
