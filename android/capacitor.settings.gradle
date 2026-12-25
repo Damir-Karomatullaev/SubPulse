@@ -6,5 +6,8 @@ project(':capacitor-android').projectDir = new File('../frontend/node_modules/@c
 include ':capacitor-community-sqlite'
 project(':capacitor-community-sqlite').projectDir = new File('../frontend/node_modules/@capacitor-community/sqlite/android')
 
+include ':capacitor-app'
+project(':capacitor-app').projectDir = new File('../frontend/node_modules/@capacitor/app/android')
+
 include ':capacitor-local-notifications'
 project(':capacitor-local-notifications').projectDir = new File('../frontend/node_modules/@capacitor/local-notifications/android')

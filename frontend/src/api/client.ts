@@ -365,10 +365,24 @@ export const api = {
   },
 
   startSyncSession(ttlSeconds = 300): Promise<SyncSessionStartResponse> {
-    return request<SyncSessionStartResponse>('/api/sync/session/start', {
+    return request<SyncSessionStartResponse>('/api/sync/pair/start', {
       method: 'POST',
-      body: JSON.stringify({ ttl_seconds: ttlSeconds, start_listener: true }),
+      body: JSON.stringify({ ttl_seconds: ttlSeconds, start_listener: true, mode: 'pair' }),
     });
+  },
+
+  updateSyncSettings(autoSyncEnabled: boolean): Promise<SyncStatusResponse> {
+    return request<SyncStatusResponse>('/api/sync/settings', {
+      method: 'PATCH',
+      body: JSON.stringify({ auto_sync_enabled: autoSyncEnabled }),
+    });
+  },
+
+  unpairDevice(deviceId: string): Promise<{ deleted: boolean; device_id: string }> {
+    return request<{ deleted: boolean; device_id: string }>(
+      `/api/sync/paired-devices/${encodeURIComponent(deviceId)}`,
+      { method: 'DELETE' }
+    );
   },
 
   stopSyncSession(): Promise<{ active: boolean }> {

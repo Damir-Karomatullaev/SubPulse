@@ -266,7 +266,31 @@ def _migrate_sync_schema(conn: sqlite3.Connection) -> None:
             last_sync_at TEXT NOT NULL DEFAULT '',
             last_peer_id TEXT NOT NULL DEFAULT '',
             last_peer_name TEXT NOT NULL DEFAULT '',
-            schema_version INTEGER NOT NULL DEFAULT 1
+            schema_version INTEGER NOT NULL DEFAULT 1,
+            auto_sync_enabled INTEGER NOT NULL DEFAULT 0,
+            auto_sync_port INTEGER NOT NULL DEFAULT 0
+        )
+        """
+    )
+    sync_cols = _get_table_columns(conn, "sync_state")
+    if "auto_sync_enabled" not in sync_cols:
+        conn.execute(
+            "ALTER TABLE sync_state ADD COLUMN auto_sync_enabled INTEGER NOT NULL DEFAULT 0"
+        )
+    if "auto_sync_port" not in sync_cols:
+        conn.execute(
+            "ALTER TABLE sync_state ADD COLUMN auto_sync_port INTEGER NOT NULL DEFAULT 0"
+        )
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS paired_devices (
+            device_id TEXT PRIMARY KEY,
+            device_name TEXT NOT NULL DEFAULT 'Android',
+            token_hash TEXT NOT NULL,
+            aes_key TEXT NOT NULL,
+            paired_at TEXT NOT NULL,
+            last_sync_at TEXT NOT NULL DEFAULT '',
+            last_ip TEXT NOT NULL DEFAULT ''
         )
         """
     )

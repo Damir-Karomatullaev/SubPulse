@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import hmac
 import json
 import math
@@ -32,6 +33,7 @@ from app.database import (
 SYNC_SCHEMA_VERSION = 1
 SYNC_SNAPSHOT_FORMAT = "subpulse-sync"
 DEFAULT_SESSION_TTL_SECONDS = 300
+DEFAULT_AUTO_SYNC_PORT = 47821
 TOMBSTONE_GC_DAYS = 90
 _PBKDF2_ITERATIONS = 200_000
 
@@ -52,6 +54,10 @@ def _b64u_decode(encoded: str) -> bytes:
     cleaned = encoded.strip()
     padding = "=" * (-len(cleaned) % 4)
     return base64.urlsafe_b64decode((cleaned + padding).encode("ascii"))
+
+
+def hash_device_token(token: str) -> str:
+    return hashlib.sha256(token.encode("utf-8")).hexdigest()
 
 
 def _derive_key_from_passphrase(passphrase: str, salt: bytes) -> bytes:
@@ -118,7 +124,10 @@ def get_sync_state(conn: sqlite3.Connection) -> Dict[str, Any]:
             "last_peer_id": "",
             "last_peer_name": "",
             "schema_version": SYNC_SCHEMA_VERSION,
+            "auto_sync_enabled": False,
+            "auto_sync_port": DEFAULT_AUTO_SYNC_PORT,
         }
+    keys = row.keys()
     return {
         "device_id": str(row["device_id"]),
         "device_name": str(row["device_name"] or "Mac"),
@@ -126,7 +135,98 @@ def get_sync_state(conn: sqlite3.Connection) -> Dict[str, Any]:
         "last_peer_id": str(row["last_peer_id"] or ""),
         "last_peer_name": str(row["last_peer_name"] or ""),
         "schema_version": int(row["schema_version"] or SYNC_SCHEMA_VERSION),
+        "auto_sync_enabled": bool(row["auto_sync_enabled"]) if "auto_sync_enabled" in keys else False,
+        "auto_sync_port": int(row["auto_sync_port"] or 0) if "auto_sync_port" in keys else 0,
     }
+
+
+def list_paired_devices(conn: sqlite3.Connection) -> List[Dict[str, Any]]:
+    rows = conn.execute(
+        "SELECT device_id, device_name, paired_at, last_sync_at, last_ip FROM paired_devices ORDER BY paired_at DESC"
+    ).fetchall()
+    return [
+        {
+            "device_id": str(r["device_id"]),
+            "device_name": str(r["device_name"] or "Android"),
+            "paired_at": str(r["paired_at"]),
+            "last_sync_at": str(r["last_sync_at"] or ""),
+            "last_ip": str(r["last_ip"] or ""),
+        }
+        for r in rows
+    ]
+
+
+def save_paired_device(
+    conn: sqlite3.Connection,
+    device_id: str,
+    device_name: str,
+    token_hash: str,
+    aes_key_b64u: str,
+    client_ip: str = "",
+) -> Dict[str, Any]:
+    now = utc_now_iso()
+    conn.execute(
+        """
+        INSERT INTO paired_devices (device_id, device_name, token_hash, aes_key, paired_at, last_sync_at, last_ip)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(device_id) DO UPDATE SET
+            device_name = excluded.device_name,
+            token_hash = excluded.token_hash,
+            aes_key = excluded.aes_key,
+            paired_at = excluded.paired_at,
+            last_sync_at = excluded.last_sync_at,
+            last_ip = excluded.last_ip
+        """,
+        (device_id, device_name or "Android", token_hash, aes_key_b64u, now, now, client_ip),
+    )
+    return {
+        "device_id": device_id,
+        "device_name": device_name or "Android",
+        "paired_at": now,
+        "last_sync_at": now,
+        "last_ip": client_ip,
+    }
+
+
+def _get_paired_device_secret(
+    conn: sqlite3.Connection, device_id: str
+) -> Optional[Dict[str, str]]:
+    row = conn.execute(
+        "SELECT device_id, device_name, token_hash, aes_key FROM paired_devices WHERE device_id = ?",
+        (device_id,),
+    ).fetchone()
+    if row is None:
+        return None
+    return {
+        "device_id": str(row["device_id"]),
+        "device_name": str(row["device_name"] or "Android"),
+        "token_hash": str(row["token_hash"]),
+        "aes_key": str(row["aes_key"]),
+    }
+
+
+def delete_paired_device(conn: sqlite3.Connection, device_id: str) -> bool:
+    cursor = conn.execute(
+        "DELETE FROM paired_devices WHERE device_id = ?", (device_id,)
+    )
+    return cursor.rowcount > 0
+
+
+def set_auto_sync_enabled_db(
+    conn: sqlite3.Connection, enabled: bool, port: Optional[int] = None
+) -> Dict[str, Any]:
+    get_local_device_id(conn)
+    if port is not None:
+        conn.execute(
+            "UPDATE sync_state SET auto_sync_enabled = ?, auto_sync_port = ? WHERE id = 1",
+            (1 if enabled else 0, int(port)),
+        )
+    else:
+        conn.execute(
+            "UPDATE sync_state SET auto_sync_enabled = ? WHERE id = 1",
+            (1 if enabled else 0,),
+        )
+    return get_sync_state(conn)
 
 
 def _update_sync_peer_metadata(
@@ -134,6 +234,7 @@ def _update_sync_peer_metadata(
     peer_id: str,
     peer_name: str,
     synced_at: str,
+    client_ip: str = "",
 ) -> None:
     get_local_device_id(conn)
     conn.execute(
@@ -142,8 +243,17 @@ def _update_sync_peer_metadata(
         SET last_sync_at = ?, last_peer_id = ?, last_peer_name = ?
         WHERE id = 1
         """,
-        (synced_at, str(peer_id or ""), str(peer_name or ""),),
+        (synced_at, str(peer_id or ""), str(peer_name or "")),
     )
+    if peer_id:
+        conn.execute(
+            """
+            UPDATE paired_devices
+            SET last_sync_at = ?, last_ip = CASE WHEN ? != '' THEN ? ELSE last_ip END
+            WHERE device_id = ?
+            """,
+            (synced_at, client_ip, client_ip, peer_id),
+        )
 
 
 def export_bundle(conn: sqlite3.Connection) -> Dict[str, Any]:
@@ -281,23 +391,22 @@ def _recompute_incoming_rate_pivot(
     target_base: str,
     local_rates: Dict[str, float],
 ) -> float:
-    """Return factor to convert incoming rate_to_base (vs incoming_base) to target_base."""
     if incoming_base == target_base:
         return 1.0
-    # Best source: target_base rate inside incoming currencies
     for cur in incoming_currencies:
         if str(cur.get("code", "")).upper() == target_base:
             val = float(cur.get("rate_to_base", 0) or 0)
             if math.isfinite(val) and val > 0:
                 return 1.0 / val
-    # Fallback: incoming_base rate inside local currencies
     local_in_rate = float(local_rates.get(incoming_base, 0) or 0)
     if math.isfinite(local_in_rate) and local_in_rate > 0:
         return local_in_rate
     return 1.0
 
 
-def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str, Any]:
+def merge_bundle(
+    conn: sqlite3.Connection, incoming: Dict[str, Any], client_ip: str = ""
+) -> Dict[str, Any]:
     if not isinstance(incoming, dict):
         raise ValueError("Пакет синхронизации должен быть JSON-объектом")
     schema_ver = int(incoming.get("schema_version", 1))
@@ -324,7 +433,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
         "conflicts_resolved": 0,
     }
 
-    # 1. Settings (3 independent LWW groups)
     local_settings_row = conn.execute("SELECT * FROM settings WHERE id = 1").fetchone()
     local_base = str(local_settings_row["base_currency"]).upper() if local_settings_row else "RUB"
     winning_base = local_base
@@ -344,7 +452,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
     )
 
     if inc_settings and local_settings_row is not None:
-        # Group A: budget + base_currency
         loc_budget_key = _lww_key(
             local_settings_row["budget_updated_at"], None, local_settings_row["budget_updated_by"]
         )
@@ -354,7 +461,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
         if inc_budget_key > loc_budget_key and inc_settings.get("base_currency"):
             new_base = str(inc_settings["base_currency"]).strip().upper()
             new_budget = round(float(inc_settings.get("monthly_budget", local_settings_row["monthly_budget"])), 2)
-            # Rebase existing local currencies if base changed
             if new_base != local_base:
                 winning_base = new_base
                 pivot_row = next(
@@ -396,7 +502,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
             )
             stats["settings_updated"] += 1
 
-        # Group B: rates_meta
         loc_rates_key = _lww_key(
             local_settings_row["rates_meta_updated_at"], None, local_settings_row["rates_meta_updated_by"]
         )
@@ -420,7 +525,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
             )
             stats["settings_updated"] += 1
 
-        # Group C: dashboard_layout_json
         loc_layout_key = _lww_key(
             local_settings_row["layout_updated_at"], None, local_settings_row["layout_updated_by"]
         )
@@ -442,7 +546,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
             )
             stats["settings_updated"] += 1
 
-    # 2. Currencies (LWW per code, with base-currency rebase protection)
     inc_currencies = incoming.get("currencies") or []
     rate_factor = _recompute_incoming_rate_pivot(
         inc_currencies, incoming_base, winning_base, local_rates_map
@@ -455,7 +558,7 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
         inc_del = str(cur["deleted_at"]) if cur.get("deleted_at") else None
         inc_by = str(cur.get("updated_by") or peer_id)
         if code == winning_base:
-            inc_del = None  # Never tombstone the active base currency
+            inc_del = None
 
         raw_rate = float(cur.get("rate_to_base", 1.0) or 1.0)
         if code == winning_base:
@@ -518,13 +621,11 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
             else:
                 stats["currencies_skipped"] += 1
 
-    # Guarantee winning base currency always has rate_to_base = 1.0 and is active
     conn.execute(
         "UPDATE currencies SET rate_to_base = 1.0, deleted_at = NULL WHERE code = ?",
         (winning_base,),
     )
 
-    # 3. Templates (LWW per uuid)
     for tpl in incoming.get("templates") or []:
         t_uuid = str(tpl.get("uuid") or "").strip()
         if not t_uuid:
@@ -600,7 +701,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
             else:
                 stats["templates_skipped"] += 1
 
-    # 4. Subscriptions (LWW per uuid)
     sub_uuid_to_local_id: Dict[str, Optional[int]] = {}
     for sub in incoming.get("subscriptions") or []:
         s_uuid = str(sub.get("uuid") or "").strip()
@@ -643,10 +743,7 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
                 ),
             )
             local_id = int(cur.lastrowid)
-            if inc_del is None:
-                sub_uuid_to_local_id[s_uuid] = local_id
-            else:
-                sub_uuid_to_local_id[s_uuid] = None
+            sub_uuid_to_local_id[s_uuid] = local_id if inc_del is None else None
             stats["subscriptions_applied"] += 1
         else:
             loc_id = int(existing["id"])
@@ -690,7 +787,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
                     )
                     sub_uuid_to_local_id[s_uuid] = None
                 else:
-                    # Re-link historical payments if subscription was restored
                     conn.execute(
                         "UPDATE payment_history SET subscription_id = ? WHERE subscription_uuid = ? AND subscription_id IS NULL",
                         (loc_id, s_uuid),
@@ -701,11 +797,9 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
                 sub_uuid_to_local_id[s_uuid] = loc_id if existing["deleted_at"] is None else None
                 stats["subscriptions_skipped"] += 1
 
-    # Complete uuid -> active local id map for payment linking
     for row in conn.execute("SELECT id, uuid FROM subscriptions WHERE deleted_at IS NULL").fetchall():
         sub_uuid_to_local_id.setdefault(str(row["uuid"]), int(row["id"]))
 
-    # 5. Payment history (union + dedup by (subscription_uuid, billing_date), manual > auto)
     for pay in incoming.get("payment_history") or []:
         p_uuid = str(pay.get("uuid") or "").strip() or new_uuid()
         s_uuid = str(pay["subscription_uuid"]).strip() if pay.get("subscription_uuid") else None
@@ -724,8 +818,7 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
             ).fetchone()
         if existing is None:
             existing = conn.execute(
-                "SELECT * FROM payment_history WHERE uuid = ?",
-                (p_uuid,),
+                "SELECT * FROM payment_history WHERE uuid = ?", (p_uuid,)
             ).fetchone()
 
         if existing is None:
@@ -760,8 +853,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
             )
             stats["payments_applied"] += 1
         else:
-            # Dedup / conflict rules:
-            # 1) Tombstone wins if strictly newer than other's updated_at
             loc_del_ms = parse_iso_ms(existing["deleted_at"])
             loc_upd_ms = parse_iso_ms(existing["updated_at"])
             inc_del_ms = parse_iso_ms(inc_del)
@@ -777,7 +868,6 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
                 elif not inc_is_deleted and inc_upd_ms > loc_del_ms:
                     should_apply = True
             elif not loc_is_deleted and not inc_is_deleted:
-                # Both active: manual beats auto!
                 if inc_source == "manual" and str(existing["source"]) == "auto":
                     should_apply = True
                     stats["conflicts_resolved"] += 1
@@ -828,9 +918,8 @@ def merge_bundle(conn: sqlite3.Connection, incoming: Dict[str, Any]) -> Dict[str
                     stats["payments_deduplicated"] += 1
                 stats["payments_skipped"] += 1
 
-    # Sync denormalized exchange_rates snapshot on settings and record sync peer metadata
     _sync_settings_exchange_rates_snapshot(conn)
-    _update_sync_peer_metadata(conn, peer_id, peer_name, now)
+    _update_sync_peer_metadata(conn, peer_id, peer_name, now, client_ip=client_ip)
     return stats
 
 
@@ -893,7 +982,27 @@ def detect_lan_ip() -> str:
     return "127.0.0.1"
 
 
-def _find_free_lan_port() -> int:
+def detect_mdns_hostname() -> str:
+    try:
+        host = socket.gethostname().strip()
+        if not host:
+            return "localhost.local"
+        if host.lower().endswith(".local"):
+            return host
+        return f"{host}.local"
+    except OSError:
+        return "localhost.local"
+
+
+def _bind_preferred_lan_port(preferred: int = DEFAULT_AUTO_SYNC_PORT) -> int:
+    if preferred > 1024:
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                sock.bind(("0.0.0.0", preferred))
+                return int(preferred)
+        except OSError:
+            pass
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
         sock.bind(("0.0.0.0", 0))
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
@@ -901,135 +1010,244 @@ def _find_free_lan_port() -> int:
 
 
 class SyncSessionManager:
-    """Manages ephemeral Wi-Fi QR pairing session and isolated sync-only LAN listener."""
+    """Manages isolated LAN listener for BOTH persistent paired devices AND one-time QR pairing."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
+        # Ephemeral one-time pairing / legacy session state
         self._token: Optional[str] = None
         self._key_bytes: Optional[bytes] = None
         self._expires_at_mono: float = 0.0
         self._expires_at_iso: str = ""
+        # Shared isolated LAN listener state
         self._host: str = ""
         self._port: int = 0
+        self._persistent: bool = False
         self._server: Any = None
         self._thread: Optional[threading.Thread] = None
         self._last_exchange_at: str = ""
         self._last_exchange_stats: Optional[Dict[str, int]] = None
+        self._last_paired_device_name: str = ""
 
-    def is_active(self) -> bool:
+    def _clear_ephemeral_locked(self) -> None:
+        self._token = None
+        self._key_bytes = None
+        self._expires_at_mono = 0.0
+        self._expires_at_iso = ""
+
+    def _stop_listener_locked(self) -> None:
+        server = self._server
+        thread = self._thread
+        self._server = None
+        self._thread = None
+        self._port = 0
+        self._host = ""
+        self._persistent = False
+        if server is not None:
+            server.should_exit = True
+        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
+            thread.join(timeout=2.0)
+
+    def _ensure_listener_locked(self, preferred_port: int, persistent: bool) -> int:
+        if self._server is not None and self._thread is not None and self._thread.is_alive():
+            if persistent:
+                self._persistent = True
+            return self._port
+        port = _bind_preferred_lan_port(preferred_port)
+        self._host = detect_lan_ip()
+        self._port = port
+        self._persistent = persistent
+        self._start_lan_listener_locked(port)
+        return port
+
+    def is_ephemeral_active(self) -> bool:
         with self._lock:
             if not self._token:
                 return False
             if time.monotonic() >= self._expires_at_mono:
-                self._stop_locked()
+                self._clear_ephemeral_locked()
+                if not self._persistent:
+                    self._stop_listener_locked()
                 return False
             return True
 
+    def is_active(self) -> bool:
+        return self.is_ephemeral_active()
+
+    def is_listener_running(self) -> bool:
+        with self._lock:
+            return self._server is not None and self._thread is not None and self._thread.is_alive()
+
     def public_status(self) -> Dict[str, Any]:
         with self._lock:
-            active = bool(self._token) and time.monotonic() < self._expires_at_mono
-            if self._token and not active:
-                self._stop_locked()
+            eph_active = bool(self._token) and time.monotonic() < self._expires_at_mono
+            if self._token and not eph_active:
+                self._clear_ephemeral_locked()
+                if not self._persistent:
+                    self._stop_listener_locked()
+            running = self._server is not None and self._thread is not None and self._thread.is_alive()
             return {
-                "active": active,
-                "host": self._host if active else "",
-                "port": self._port if active else 0,
-                "expires_at": self._expires_at_iso if active else "",
+                "active": eph_active,
+                "listener_running": running,
+                "persistent": self._persistent and running,
+                "host": self._host if running else detect_lan_ip(),
+                "mdns": detect_mdns_hostname(),
+                "port": self._port if running else 0,
+                "expires_at": self._expires_at_iso if eph_active else "",
                 "last_exchange_at": self._last_exchange_at,
                 "last_exchange_stats": self._last_exchange_stats,
+                "last_paired_device_name": self._last_paired_device_name,
             }
+
+    def sync_listener_with_db(self) -> None:
+        """Start/stop persistent LAN listener on app launch according to SQLite settings."""
+        with db_session() as conn:
+            st = get_sync_state(conn)
+            enabled = bool(st.get("auto_sync_enabled"))
+            saved_port = int(st.get("auto_sync_port") or DEFAULT_AUTO_SYNC_PORT)
+        if enabled:
+            with self._lock:
+                port = self._ensure_listener_locked(saved_port, persistent=True)
+            if port != saved_port:
+                with db_session() as conn:
+                    set_auto_sync_enabled_db(conn, True, port=port)
+        else:
+            with self._lock:
+                self._persistent = False
+                if not self._token:
+                    self._stop_listener_locked()
+
+    def set_auto_sync(self, enabled: bool, start_listener: bool = True) -> Dict[str, Any]:
+        with db_session() as conn:
+            st = get_sync_state(conn)
+            saved_port = int(st.get("auto_sync_port") or DEFAULT_AUTO_SYNC_PORT)
+
+        bound_port = saved_port
+        with self._lock:
+            if enabled and start_listener:
+                bound_port = self._ensure_listener_locked(saved_port, persistent=True)
+            else:
+                self._persistent = False
+                if not self._token:
+                    self._stop_listener_locked()
+
+        with db_session() as conn:
+            updated = set_auto_sync_enabled_db(conn, enabled, port=bound_port)
+        return updated
 
     def start_session(
         self,
         ttl_seconds: int = DEFAULT_SESSION_TTL_SECONDS,
         start_listener: bool = True,
+        mode: str = "pair",
     ) -> Dict[str, Any]:
         ttl = max(30, min(int(ttl_seconds), 900))
+        with db_session() as conn:
+            st = get_sync_state(conn)
+            device_id = st["device_id"]
+            device_name = st["device_name"]
+            preferred_port = int(st.get("auto_sync_port") or DEFAULT_AUTO_SYNC_PORT)
+            auto_sync = bool(st.get("auto_sync_enabled"))
+
         with self._lock:
-            self._stop_locked()
             token = _b64u_encode(secrets.token_bytes(32))
             key_bytes = secrets.token_bytes(32)
-            host = detect_lan_ip()
-            port = _find_free_lan_port() if start_listener else 0
             expires_at_iso = (
                 datetime.now(timezone.utc) + timedelta(seconds=ttl)
             ).isoformat(timespec="milliseconds")
 
             self._token = token
             self._key_bytes = key_bytes
-            self._host = host
-            self._port = port
             self._expires_at_mono = time.monotonic() + ttl
             self._expires_at_iso = expires_at_iso
 
             if start_listener:
-                self._start_lan_listener_locked(port)
+                port = self._ensure_listener_locked(preferred_port, persistent=auto_sync)
+                host = self._host
+            else:
+                port = 0
+                host = detect_lan_ip()
 
-            with db_session() as conn:
-                device_id = get_local_device_id(conn)
-
+            mdns = detect_mdns_hostname()
             qr_payload = {
-                "v": SYNC_SCHEMA_VERSION,
+                "v": 2 if mode == "pair" else SYNC_SCHEMA_VERSION,
+                "mode": mode,
                 "host": host,
+                "mdns": mdns,
                 "port": port,
                 "token": token,
                 "key": _b64u_encode(key_bytes),
                 "mac_device_id": device_id,
+                "mac_name": device_name,
                 "expires_at": expires_at_iso,
             }
             return {
                 "active": True,
+                "mode": mode,
                 "host": host,
+                "mdns": mdns,
                 "port": port,
                 "expires_at": expires_at_iso,
                 "ttl_seconds": ttl,
                 "qr_payload": qr_payload,
             }
 
-    def stop_session(self) -> Dict[str, Any]:
+    def stop_session(self, stop_persistent: bool = False) -> Dict[str, Any]:
         with self._lock:
-            self._stop_locked()
+            self._clear_ephemeral_locked()
+            if stop_persistent or not self._persistent:
+                self._stop_listener_locked()
         return {"active": False}
-
-    def _stop_locked(self) -> None:
-        self._token = None
-        self._key_bytes = None
-        self._expires_at_mono = 0.0
-        self._expires_at_iso = ""
-        self._host = ""
-        self._port = 0
-        server = self._server
-        thread = self._thread
-        self._server = None
-        self._thread = None
-        if server is not None:
-            server.should_exit = True
-        if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-            thread.join(timeout=2.0)
 
     def _start_lan_listener_locked(self, port: int) -> None:
         import uvicorn
-        from fastapi import FastAPI, Header, HTTPException, status
+        from fastapi import FastAPI, Header, HTTPException, Request, status
 
         sync_app = FastAPI(title="SubPulse Sync Listener", docs_url=None, redoc_url=None)
         manager = self
 
         @sync_app.get("/api/sync/ping")
         def sync_ping() -> Dict[str, Any]:
-            if not manager.is_active():
-                raise HTTPException(status_code=status.HTTP_410_GONE, detail="Sync session expired")
-            return {"ok": True, "v": SYNC_SCHEMA_VERSION}
+            if not manager.is_listener_running():
+                raise HTTPException(status_code=status.HTTP_410_GONE, detail="Sync listener inactive")
+            with db_session() as conn:
+                device_id = get_local_device_id(conn)
+            return {"ok": True, "v": SYNC_SCHEMA_VERSION, "mac_device_id": device_id}
 
-        @sync_app.post("/api/sync/exchange")
-        def sync_exchange_lan(
+        @sync_app.post("/api/sync/pair/complete")
+        def sync_pair_complete_lan(
             envelope: Dict[str, Any],
+            request: Request,
             authorization: Optional[str] = Header(default=None),
         ) -> Dict[str, Any]:
             token = ""
             if authorization and authorization.lower().startswith("bearer "):
                 token = authorization[7:].strip()
+            client_ip = request.client.host if request.client else ""
             try:
-                return manager.handle_encrypted_exchange(token, envelope)
+                return manager.handle_pair_complete(token, envelope, client_ip=client_ip)
+            except SyncAuthError as exc:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+            except SyncCryptoError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
+            except ValueError as exc:
+                raise HTTPException(status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(exc)) from exc
+
+        @sync_app.post("/api/sync/exchange")
+        def sync_exchange_lan(
+            envelope: Dict[str, Any],
+            request: Request,
+            authorization: Optional[str] = Header(default=None),
+            x_device_id: Optional[str] = Header(default=None),
+        ) -> Dict[str, Any]:
+            token = ""
+            if authorization and authorization.lower().startswith("bearer "):
+                token = authorization[7:].strip()
+            client_ip = request.client.host if request.client else ""
+            try:
+                return manager.handle_encrypted_exchange(
+                    token, envelope, device_id=x_device_id, client_ip=client_ip
+                )
             except SyncAuthError as exc:
                 raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
             except SyncCryptoError as exc:
@@ -1055,25 +1273,115 @@ class SyncSessionManager:
         self._thread = thread
         thread.start()
 
-    def _validate_token_and_get_key(self, token: str) -> bytes:
+    def _validate_ephemeral_token_and_get_key(self, token: str) -> bytes:
         with self._lock:
             if not self._token or not self._key_bytes:
                 raise SyncAuthError("Сессия синхронизации не активна")
             if time.monotonic() >= self._expires_at_mono:
-                self._stop_locked()
+                self._clear_ephemeral_locked()
+                if not self._persistent:
+                    self._stop_listener_locked()
                 raise SyncAuthError("Срок действия QR-сессии истёк")
             if not token or not hmac.compare_digest(token, self._token):
                 raise SyncAuthError("Неверный токен синхронизации")
             return self._key_bytes
 
-    def handle_encrypted_exchange(
-        self, token: str, envelope: Dict[str, Any]
+    def handle_pair_complete(
+        self, token: str, envelope: Dict[str, Any], client_ip: str = ""
     ) -> Dict[str, Any]:
-        key_bytes = self._validate_token_and_get_key(token)
+        pairing_key = self._validate_ephemeral_token_and_get_key(token)
+        payload = decrypt_json_envelope(envelope, pairing_key)
+
+        peer_id = str(payload.get("device_id") or "").strip()
+        peer_name = str(payload.get("device_name") or "Android").strip()[:80]
+        if not peer_id:
+            raise ValueError("Отсутствует device_id устройства Android")
+
+        permanent_token = _b64u_encode(secrets.token_bytes(32))
+        permanent_key = secrets.token_bytes(32)
+        permanent_key_b64u = _b64u_encode(permanent_key)
+        token_hash = hash_device_token(permanent_token)
+
+        incoming_bundle = payload.get("bundle")
+        merge_stats: Optional[Dict[str, int]] = None
+
+        with db_session() as conn:
+            st = get_sync_state(conn)
+            mac_device_id = st["device_id"]
+            mac_name = st["device_name"]
+            save_paired_device(
+                conn,
+                device_id=peer_id,
+                device_name=peer_name,
+                token_hash=token_hash,
+                aes_key_b64u=permanent_key_b64u,
+                client_ip=client_ip,
+            )
+            # Automatically turn on persistent auto-sync listener on pairing
+            preferred_port = self._port or int(st.get("auto_sync_port") or DEFAULT_AUTO_SYNC_PORT)
+            set_auto_sync_enabled_db(conn, True, port=preferred_port)
+            if isinstance(incoming_bundle, dict):
+                merge_stats = merge_bundle(conn, incoming_bundle, client_ip=client_ip)
+            response_bundle = export_bundle(conn)
+
+        now = utc_now_iso()
+        with self._lock:
+            # One-time pairing token consumed immediately!
+            self._clear_ephemeral_locked()
+            self._persistent = True
+            self._last_exchange_at = now
+            self._last_exchange_stats = merge_stats
+            self._last_paired_device_name = peer_name
+            host = self._host or detect_lan_ip()
+            port = self._port or preferred_port
+
+        response_data = {
+            "paired": True,
+            "device_token": permanent_token,
+            "device_key": permanent_key_b64u,
+            "mac_device_id": mac_device_id,
+            "mac_name": mac_name,
+            "mac_host": host,
+            "mac_mdns": detect_mdns_hostname(),
+            "port": port,
+            "stats": merge_stats,
+            "bundle": response_bundle,
+        }
+        return {
+            "ok": True,
+            "synced_at": now,
+            "envelope": encrypt_json_envelope(response_data, pairing_key),
+        }
+
+    def _resolve_exchange_key(
+        self, token: str, device_id: Optional[str]
+    ) -> Tuple[bytes, Optional[str]]:
+        # 1. Persistent paired device auth (X-Device-Id + permanent Bearer token)
+        if device_id and device_id.strip():
+            norm_dev = device_id.strip()
+            with db_session() as conn:
+                rec = _get_paired_device_secret(conn, norm_dev)
+            if rec is None:
+                raise SyncAuthError("Устройство отвязано или не найдено на Mac")
+            if not token or not hmac.compare_digest(hash_device_token(token), rec["token_hash"]):
+                raise SyncAuthError("Неверный постоянный токен устройства")
+            return _b64u_decode(rec["aes_key"]), norm_dev
+
+        # 2. Legacy ephemeral one-time session auth
+        return self._validate_ephemeral_token_and_get_key(token), None
+
+    def handle_encrypted_exchange(
+        self,
+        token: str,
+        envelope: Dict[str, Any],
+        device_id: Optional[str] = None,
+        client_ip: str = "",
+    ) -> Dict[str, Any]:
+        key_bytes, paired_dev_id = self._resolve_exchange_key(token, device_id)
         incoming_bundle = decrypt_json_envelope(envelope, key_bytes)
 
         with db_session() as conn:
-            merge_stats = merge_bundle(conn, incoming_bundle)
+            merge_stats = merge_bundle(conn, incoming_bundle, client_ip=client_ip)
             response_bundle = export_bundle(conn)
 
         now = utc_now_iso()
@@ -1087,6 +1395,7 @@ class SyncSessionManager:
             "stats": merge_stats,
             "envelope": encrypted_response,
             "synced_at": now,
+            "paired_device_id": paired_dev_id,
         }
 
 

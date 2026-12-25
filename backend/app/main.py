@@ -14,6 +14,7 @@ from fastapi.staticfiles import StaticFiles
 from app.database import count_subscriptions, db_session, init_db
 from app.models import DemoResetResponse, HealthResponse
 from app.rollover import run_auto_rollover
+from app.sync import sync_session_manager
 from app.routes import (
     currencies,
     dashboard,
@@ -52,7 +53,14 @@ async def lifespan(_app: FastAPI) -> AsyncGenerator[None, None]:
         seed_if_empty(conn)
         seed_templates_if_empty(conn)
         run_auto_rollover(conn)
+    # Start persistent LAN sync listener if user enabled Auto-Sync on Mac
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        try:
+            sync_session_manager.sync_listener_with_db()
+        except Exception:
+            pass
     yield
+    sync_session_manager.stop_session(stop_persistent=True)
 
 
 app = FastAPI(

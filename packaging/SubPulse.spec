@@ -46,15 +46,20 @@ hiddenimports = [
     "app.csv_utils",
     "app.fx_rates",
     "app.rollover",
+    "app.sync",
     "app.routes.subscriptions",
     "app.routes.dashboard",
     "app.routes.settings",
     "app.routes.currencies",
     "app.routes.templates",
     "app.routes.payments",
+    "app.routes.sync",
+    "cryptography",
+    "cryptography.hazmat.primitives.ciphers.aead",
+    "cryptography.hazmat.primitives.kdf.pbkdf2",
 ]
 
-for pkg in ("webview", "objc", "AppKit", "Foundation", "WebKit"):
+for pkg in ("webview", "objc", "AppKit", "Foundation", "WebKit", "cryptography"):
     try:
         d, b, h = collect_all(pkg)
         datas += d
@@ -117,8 +122,8 @@ app = BUNDLE(
         "CFBundleName": "SubPulse",
         "CFBundleDisplayName": "SubPulse",
         "CFBundleIdentifier": "com.subpulse.app",
-        "CFBundleShortVersionString": "1.0.0",
-        "CFBundleVersion": "1.0.0",
+        "CFBundleShortVersionString": "1.1.0",
+        "CFBundleVersion": "1.1.0",
         "CFBundlePackageType": "APPL",
         "CFBundleSignature": "SPUL",
         "CFBundleIconFile": "SubPulse.icns",
@@ -128,6 +133,7 @@ app = BUNDLE(
         "NSAppTransportSecurity": {
             "NSAllowsLocalNetworking": True,
         },
+        "NSLocalNetworkUsageDescription": "SubPulse использует локальную сеть Wi-Fi для зашифрованной синхронизации подписок с вашим Android-устройством.",
         "NSHumanReadableCopyright": "SubPulse Local Edition",
     },
 )

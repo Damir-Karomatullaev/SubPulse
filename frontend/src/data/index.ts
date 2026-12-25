@@ -5,6 +5,7 @@ import { localSqliteProvider } from './localSqlite/sqliteProvider';
 
 export type SubPulseDataClient = typeof api & {
   exchangeWithMacQr: (qrPayload: SyncQrPayload) => Promise<SyncMergeStats>;
+  autoSyncWithPairedMac: () => Promise<{ stats: SyncMergeStats; syncedAt: string }>;
   isAndroidLocal: boolean;
 };
 
@@ -13,6 +14,9 @@ const httpAdapter: SubPulseDataClient = {
   isAndroidLocal: false,
   async exchangeWithMacQr(_qrPayload: SyncQrPayload): Promise<SyncMergeStats> {
     throw new Error('Сканирование QR выполняется в Android-приложении SubPulse.');
+  },
+  async autoSyncWithPairedMac(): Promise<{ stats: SyncMergeStats; syncedAt: string }> {
+    throw new Error('Автосинхронизация с Mac выполняется на Android.');
   },
 };
 
@@ -50,11 +54,14 @@ const androidAdapter: SubPulseDataClient = {
   saveDashboardLayout: (w) => localSqliteProvider.saveDashboardLayout(w),
   resetDashboardLayout: () => localSqliteProvider.resetDashboardLayout(),
   getSyncStatus: () => localSqliteProvider.getSyncStatus(),
+  updateSyncSettings: (enabled) => localSqliteProvider.updateSyncSettings(enabled),
+  unpairDevice: (deviceId) => localSqliteProvider.unpairDevice(deviceId),
   startSyncSession: (t) => localSqliteProvider.startSyncSession(t),
   stopSyncSession: () => localSqliteProvider.stopSyncSession(),
   exportSyncFile: (p) => localSqliteProvider.exportSyncFile(p),
   importSyncFile: (s, p) => localSqliteProvider.importSyncFile(s, p),
   exchangeWithMacQr: (qr) => localSqliteProvider.exchangeWithMacQr(qr),
+  autoSyncWithPairedMac: () => localSqliteProvider.autoSyncWithPairedMac(),
 };
 
 export const dataClient: SubPulseDataClient = isAndroidNative() ? androidAdapter : httpAdapter;

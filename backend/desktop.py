@@ -122,7 +122,7 @@ class BackendRunner:
         try:
             from app.sync import sync_session_manager
 
-            sync_session_manager.stop_session()
+            sync_session_manager.stop_session(stop_persistent=True)
         except Exception:
             pass
         if self.server is not None:

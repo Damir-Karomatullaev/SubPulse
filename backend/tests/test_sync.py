@@ -416,3 +416,131 @@ def test_snapshot_file_export_and_import_with_passphrase(tmp_path: Path) -> None
         stats = import_snapshot_file(oc, enc_snap, passphrase="strong-demo-password")
         assert stats["subscriptions_applied"] == 1
         assert [s["name"] for s in fetch_all_subscriptions(oc)] == ["Snapshot Sub"]
+
+
+def test_persistent_pairing_auto_sync_and_unpair_revocation(sync_env) -> None:
+    client, db_path = sync_env
+
+    # 1. Start one-time pairing QR session
+    start = client.post("/api/sync/pair/start", json={"ttl_seconds": 120, "start_listener": False})
+    assert start.status_code == 200
+    qr = start.json()["qr_payload"]
+    assert qr["mode"] == "pair"
+    assert qr["mdns"].endswith(".local")
+    pairing_token = qr["token"]
+    pairing_key = _b64u_decode(qr["key"])
+
+    # 2. Android completes pairing with its device_id + initial bundle
+    android_bundle = {
+        "schema_version": 1,
+        "device_id": "android-persist-1",
+        "device_name": "Pixel 9 Pro",
+        "exported_at": "2026-12-25T09:00:00.000+00:00",
+        "settings": None,
+        "currencies": [],
+        "templates": [],
+        "subscriptions": [
+            {
+                "uuid": "55555555-5555-4555-8555-555555555555",
+                "name": "Persistent Paired Sub",
+                "category": "Облако",
+                "amount": 350.0,
+                "currency": "RUB",
+                "billing_cycle": "monthly",
+                "next_billing_date": "2027-01-20",
+                "status": "active",
+                "payment_method": "",
+                "color": "#0ea5e9",
+                "icon": "cloud",
+                "url": "",
+                "notes": "",
+                "auto_renew": True,
+                "created_at": "2026-12-25T09:00:00.000+00:00",
+                "updated_at": "2026-12-25T09:00:00.000+00:00",
+                "updated_by": "android-persist-1",
+                "deleted_at": None,
+            }
+        ],
+        "payment_history": [],
+    }
+    pair_env = encrypt_json_envelope(
+        {"device_id": "android-persist-1", "device_name": "Pixel 9 Pro", "bundle": android_bundle},
+        pairing_key,
+    )
+    pair_res = client.post(
+        "/api/sync/pair/complete",
+        json=pair_env,
+        headers={"Authorization": f"Bearer {pairing_token}"},
+    )
+    assert pair_res.status_code == 200
+    pair_data = decrypt_json_envelope(pair_res.json()["envelope"], pairing_key)
+    assert pair_data["paired"] is True
+    perm_token = pair_data["device_token"]
+    perm_key = _b64u_decode(pair_data["device_key"])
+
+    # 3. One-time pairing token MUST be consumed (replay rejected with 401!)
+    replay_res = client.post(
+        "/api/sync/pair/complete",
+        json=pair_env,
+        headers={"Authorization": f"Bearer {pairing_token}"},
+    )
+    assert replay_res.status_code == 401
+
+    # 4. Raw bearer token MUST NOT be stored plaintext in paired_devices
+    with db_session(db_path) as conn:
+        row = conn.execute(
+            "SELECT token_hash, device_name FROM paired_devices WHERE device_id = 'android-persist-1'"
+        ).fetchone()
+        assert row is not None
+        assert row["token_hash"] != perm_token
+        assert len(row["token_hash"]) == 64  # SHA-256 hex
+
+    # 5. Silent auto-sync exchange works WITHOUT any active QR session!
+    status_res = client.get("/api/sync/status").json()
+    assert status_res["auto_sync_enabled"] is True
+    assert status_res["session"]["active"] is False
+    assert len(status_res["paired_devices"]) == 1
+
+    followup_bundle = copy.deepcopy(android_bundle)
+    followup_bundle["subscriptions"][0]["amount"] = 777.0
+    followup_bundle["subscriptions"][0]["updated_at"] = "2026-12-25T10:00:00.000+00:00"
+    exch_env = encrypt_json_envelope(followup_bundle, perm_key)
+    exch_res = client.post(
+        "/api/sync/exchange",
+        json=exch_env,
+        headers={
+            "Authorization": f"Bearer {perm_token}",
+            "X-Device-Id": "android-persist-1",
+        },
+    )
+    assert exch_res.status_code == 200
+    dec_mac = decrypt_json_envelope(exch_res.json()["envelope"], perm_key)
+    updated_sub = next(s for s in dec_mac["subscriptions"] if s["uuid"] == "55555555-5555-4555-8555-555555555555")
+    assert updated_sub["amount"] == 777.0
+
+    # Wrong permanent token rejected
+    assert (
+        client.post(
+            "/api/sync/exchange",
+            json=exch_env,
+            headers={"Authorization": "Bearer wrong-token", "X-Device-Id": "android-persist-1"},
+        ).status_code
+        == 401
+    )
+
+    # 6. Unpairing revokes access immediately!
+    unpair_res = client.delete("/api/sync/paired-devices/android-persist-1")
+    assert unpair_res.status_code == 200
+    assert (
+        client.post(
+            "/api/sync/exchange",
+            json=exch_env,
+            headers={"Authorization": f"Bearer {perm_token}", "X-Device-Id": "android-persist-1"},
+        ).status_code
+        == 401
+    )
+
+    # 7. Auto-sync toggle persists cleanly
+    assert client.patch("/api/sync/settings", json={"auto_sync_enabled": False}).json()["auto_sync_enabled"] is False
+    assert client.get("/api/sync/status").json()["auto_sync_enabled"] is False
+

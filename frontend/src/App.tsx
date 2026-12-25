@@ -9,8 +9,10 @@ import {
   RefreshCw,
 } from 'lucide-react';
 import { dataClient } from './data';
+import { autoSyncController } from './data/autoSync';
 import { isAndroidNative, rescheduleBillingNotifications } from './data/notifications';
 import { loadNotificationPrefs } from './components/NotificationsPanel';
+import { SyncStatusPill } from './components/SyncStatusPill';
 import { CalendarView } from './components/CalendarView';
 import { CsvModal } from './components/CsvModal';
 import { HistoryView } from './components/HistoryView';
@@ -257,9 +259,16 @@ export const App: React.FC = () => {
     }
   }, []);
 
-  // Initial load
+  // Initial load + Android auto-sync lifecycle (startup & return from background)
   useEffect(() => {
     void loadAll({ filtersOverride: DEFAULT_FILTERS });
+    if (isAndroidNative()) {
+      autoSyncController.setOnSynced(() => loadAll({ silent: true }));
+      const detach = autoSyncController.attachLifecycle();
+      void autoSyncController.syncNow({ silent: true });
+      return detach;
+    }
+    return undefined;
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
@@ -347,12 +356,14 @@ export const App: React.FC = () => {
       pushToast('success', 'Подписка добавлена', `«${payload.name}» добавлена в трекер.`);
     }
     await loadAll({ silent: true });
+    autoSyncController.scheduleDebouncedSync();
   };
 
   const handleToggleStatus = async (sub: Subscription) => {
     try {
       const updated = await dataClient.toggleSubscriptionStatus(sub.id);
       await loadAll({ silent: true });
+      autoSyncController.scheduleDebouncedSync();
       pushToast(
         'info',
         updated.status === 'active' ? 'Подписка возобновлена' : 'Подписка на паузе',
@@ -371,6 +382,7 @@ export const App: React.FC = () => {
     try {
       const res = await dataClient.markSubscriptionPaid(sub.id);
       await loadAll({ silent: true });
+      autoSyncController.scheduleDebouncedSync();
       if (payments !== null && activeTab !== 'history') {
         void fetchPayments(historyMonth);
       }
@@ -393,6 +405,7 @@ export const App: React.FC = () => {
     try {
       await dataClient.deletePayment(id);
       await fetchPayments(historyMonth);
+      autoSyncController.scheduleDebouncedSync();
       pushToast('success', 'Запись удалена', 'Запись об оплате удалена из истории.');
     } catch (err) {
       pushToast(
@@ -407,6 +420,7 @@ export const App: React.FC = () => {
     try {
       await dataClient.deleteSubscription(sub.id);
       await loadAll({ silent: true });
+      autoSyncController.scheduleDebouncedSync();
       pushToast('success', 'Подписка удалена', `«${sub.name}» удалена из списка.`);
     } catch (err) {
       pushToast(
@@ -428,6 +442,7 @@ export const App: React.FC = () => {
       setDisplayCurrency(payload.base_currency);
     }
     await loadAll({ silent: true });
+    autoSyncController.scheduleDebouncedSync();
     pushToast('success', 'Настройки сохранены', 'Данные пересчитаны по новым параметрам.');
   };
 
@@ -454,6 +469,7 @@ export const App: React.FC = () => {
   const handleCreateCurrency = async (payload: CurrencyCreatePayload) => {
     const created = await dataClient.createCurrency(payload);
     await loadAll({ silent: true });
+    autoSyncController.scheduleDebouncedSync();
     return created;
   };
 
@@ -463,6 +479,7 @@ export const App: React.FC = () => {
   ) => {
     const updated = await dataClient.updateCurrency(code, payload);
     await loadAll({ silent: true });
+    autoSyncController.scheduleDebouncedSync();
     return updated;
   };
 
@@ -474,6 +491,7 @@ export const App: React.FC = () => {
       setFilters(nextFilters);
     }
     await loadAll({ silent: true, filtersOverride: nextFilters });
+    autoSyncController.scheduleDebouncedSync();
   };
 
   const handleRefreshRates = async (
@@ -481,6 +499,7 @@ export const App: React.FC = () => {
   ): Promise<RatesRefreshResponse> => {
     const res = await dataClient.refreshRates(overrideManual);
     await loadAll({ silent: true });
+    autoSyncController.scheduleDebouncedSync();
     return res;
   };
 
@@ -490,6 +509,7 @@ export const App: React.FC = () => {
     setTemplates((prev) => [...prev, created]);
     const refreshedCurrencies = await dataClient.getCurrencies().catch(() => null);
     if (refreshedCurrencies) setCurrencies(refreshedCurrencies.items);
+    autoSyncController.scheduleDebouncedSync();
     return created;
   };
 
@@ -501,6 +521,7 @@ export const App: React.FC = () => {
     setTemplates((prev) => prev.map((t) => (t.id === id ? updated : t)));
     const refreshedCurrencies = await dataClient.getCurrencies().catch(() => null);
     if (refreshedCurrencies) setCurrencies(refreshedCurrencies.items);
+    autoSyncController.scheduleDebouncedSync();
     return updated;
   };
 
@@ -509,6 +530,7 @@ export const App: React.FC = () => {
     setTemplates((prev) => prev.filter((t) => t.id !== id));
     const refreshedCurrencies = await dataClient.getCurrencies().catch(() => null);
     if (refreshedCurrencies) setCurrencies(refreshedCurrencies.items);
+    autoSyncController.scheduleDebouncedSync();
   };
 
   // Overview layout persistence
@@ -698,6 +720,7 @@ export const App: React.FC = () => {
             </div>
 
             <div className="flex shrink-0 items-center gap-2">
+              <SyncStatusPill onClick={() => void autoSyncController.syncNow({ silent: true })} />
               {activeTab === 'overview' && (
                 <button
                   type="button"

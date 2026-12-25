@@ -335,13 +335,25 @@ export interface SyncMergeStats {
   conflicts_resolved: number;
 }
 
+export interface PairedDeviceItem {
+  device_id: string;
+  device_name: string;
+  paired_at: string;
+  last_sync_at: string;
+  last_ip: string;
+}
+
 export interface SyncSessionPublicStatus {
   active: boolean;
+  listener_running?: boolean;
+  persistent?: boolean;
   host: string;
+  mdns?: string;
   port: number;
   expires_at: string;
   last_exchange_at: string;
   last_exchange_stats: SyncMergeStats | null;
+  last_paired_device_name?: string;
 }
 
 export interface SyncStatusResponse {
@@ -351,30 +363,59 @@ export interface SyncStatusResponse {
   last_peer_id: string;
   last_peer_name: string;
   schema_version: number;
+  auto_sync_enabled: boolean;
+  auto_sync_port: number;
+  paired_devices: PairedDeviceItem[];
   session: SyncSessionPublicStatus;
 }
 
 export interface SyncQrPayload {
   v: number;
+  mode?: 'pair' | 'session';
   host: string;
+  mdns?: string;
   port: number;
   token: string;
   key: string;
   mac_device_id: string;
+  mac_name?: string;
   expires_at: string;
 }
 
 export interface SyncSessionStartResponse {
   active: boolean;
+  mode?: 'pair' | 'session';
   host: string;
+  mdns?: string;
   port: number;
   expires_at: string;
   ttl_seconds: number;
   qr_payload: SyncQrPayload;
 }
 
+export interface AndroidPairingInfo {
+  mac_device_id: string;
+  mac_name: string;
+  mac_host: string;
+  mac_mdns: string;
+  port: number;
+  device_token: string;
+  device_key: string;
+  paired_at: string;
+  last_sync_at: string;
+}
+
+export type AutoSyncState =
+  | 'unpaired'
+  | 'idle'
+  | 'syncing'
+  | 'synced'
+  | 'offline'
+  | 'revoked'
+  | 'error';
+
 export interface SyncImportFileResponse {
   ok: boolean;
   stats: SyncMergeStats;
-  state: Omit<SyncStatusResponse, 'session'>;
+  state: Omit<SyncStatusResponse, 'session' | 'paired_devices'>;
 }

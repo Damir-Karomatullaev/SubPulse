@@ -1,5 +1,6 @@
 import { CapacitorSQLite, SQLiteConnection, type SQLiteDBConnection } from '@capacitor-community/sqlite';
 import type {
+  AndroidPairingInfo,
   AppSettings,
   BillingCycle,
   CsvImportResult,
@@ -74,6 +75,53 @@ import {
 import { mergeSyncBundle, type MergeStoreState } from './merge';
 
 const DB_NAME = 'subpulse';
+const PAIRING_STORAGE_KEY = 'subpulse_mac_pairing_v1';
+
+export class SyncRevokedError extends Error {
+  constructor(message = 'Устройство отвязано на Mac') {
+    super(message);
+    this.name = 'SyncRevokedError';
+  }
+}
+
+export class SyncOfflineError extends Error {
+  constructor(message = 'Офлайн — синхронизируется при подключении к Wi-Fi') {
+    super(message);
+    this.name = 'SyncOfflineError';
+  }
+}
+
+export function getSavedMacPairing(): AndroidPairingInfo | null {
+  try {
+    const raw = localStorage.getItem(PAIRING_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<AndroidPairingInfo>;
+    if (!parsed.mac_host || !parsed.port || !parsed.device_token || !parsed.device_key) {
+      return null;
+    }
+    return parsed as AndroidPairingInfo;
+  } catch {
+    return null;
+  }
+}
+
+export function saveMacPairing(info: AndroidPairingInfo): void {
+  localStorage.setItem(PAIRING_STORAGE_KEY, JSON.stringify(info));
+}
+
+export function clearMacPairing(): void {
+  localStorage.removeItem(PAIRING_STORAGE_KEY);
+}
+
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs = 3800): Promise<Response> {
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    window.clearTimeout(timer);
+  }
+}
 
 function mapSubRow(r: Record<string, unknown>): RawSubscriptionRow {
   return {
@@ -1300,40 +1348,143 @@ class LocalSqliteDataProvider {
   async getSyncStatus(): Promise<SyncStatusResponse> {
     const conn = await this.ensureDb();
     const st = (await conn.query('SELECT * FROM sync_state WHERE id = 1')).values?.[0];
+    const pairing = getSavedMacPairing();
     return {
       device_id: String(st?.device_id || 'android'),
       device_name: String(st?.device_name || 'Android'),
-      last_sync_at: String(st?.last_sync_at || ''),
-      last_peer_id: String(st?.last_peer_id || ''),
-      last_peer_name: String(st?.last_peer_name || ''),
+      last_sync_at: pairing?.last_sync_at || String(st?.last_sync_at || ''),
+      last_peer_id: pairing?.mac_device_id || String(st?.last_peer_id || ''),
+      last_peer_name: pairing?.mac_name || String(st?.last_peer_name || ''),
       schema_version: Number(st?.schema_version || SYNC_SCHEMA_VERSION),
+      auto_sync_enabled: Boolean(pairing),
+      auto_sync_port: pairing?.port || 0,
+      paired_devices: [],
       session: {
         active: false,
-        host: '',
-        port: 0,
+        listener_running: false,
+        persistent: false,
+        host: pairing?.mac_host || '',
+        mdns: pairing?.mac_mdns || '',
+        port: pairing?.port || 0,
         expires_at: '',
-        last_exchange_at: String(st?.last_sync_at || ''),
+        last_exchange_at: pairing?.last_sync_at || String(st?.last_sync_at || ''),
         last_exchange_stats: null,
       },
     };
   }
 
+  async updateSyncSettings(_autoSyncEnabled: boolean): Promise<SyncStatusResponse> {
+    return this.getSyncStatus();
+  }
+
+  async unpairDevice(_deviceId: string): Promise<{ deleted: boolean; device_id: string }> {
+    clearMacPairing();
+    return { deleted: true, device_id: _deviceId };
+  }
+
   async startSyncSession(_ttlSeconds = 300): Promise<never> {
-    throw new Error('QR-хост запускается на macOS-приложении SubPulse.');
+    throw new Error('QR-код привязки генерируется на macOS-приложении SubPulse.');
   }
 
   async stopSyncSession(): Promise<{ active: boolean }> {
     return { active: false };
   }
 
+  private async tryEndpoints(
+    hosts: string[],
+    port: number,
+    path: string,
+    init: RequestInit
+  ): Promise<{ resp: Response; host: string }> {
+    const uniqueHosts = Array.from(new Set(hosts.map((h) => h.trim()).filter(Boolean)));
+    let lastErr: unknown = null;
+    for (const host of uniqueHosts) {
+      try {
+        const resp = await fetchWithTimeout(`http://${host}:${port}${path}`, init, 3800);
+        return { resp, host };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    throw new SyncOfflineError(
+      lastErr instanceof Error ? 'Mac недоступен в текущей сети Wi-Fi' : undefined
+    );
+  }
+
   async exchangeWithMacQr(qrPayload: SyncQrPayload): Promise<SyncMergeStats> {
     const conn = await this.ensureDb();
     const localBundle = await this.exportBundleInternal(conn);
     const keyBytes = b64uDecode(qrPayload.key);
-    const envelope = await encryptBundleEnvelope(localBundle, keyBytes);
+    const hosts = [qrPayload.host, qrPayload.mdns || ''].filter(Boolean);
 
-    const url = `http://${qrPayload.host}:${qrPayload.port}/api/sync/exchange`;
-    const resp = await fetch(url, {
+    // Persistent pairing mode (v2 one-time QR -> saves permanent token + AES key)
+    if (qrPayload.mode === 'pair' || (qrPayload.v || 1) >= 2) {
+      const pairRequest = {
+        device_id: localBundle.device_id,
+        device_name: localBundle.device_name || 'Android',
+        bundle: localBundle,
+      };
+      const envelope = await encryptBundleEnvelope(
+        pairRequest as unknown as SyncBundle,
+        keyBytes
+      );
+      const { resp, host: reachedHost } = await this.tryEndpoints(
+        hosts,
+        qrPayload.port,
+        '/api/sync/pair/complete',
+        {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${qrPayload.token}`,
+          },
+          body: JSON.stringify(envelope),
+        }
+      );
+      if (!resp.ok) {
+        let detail = `HTTP ${resp.status}`;
+        try {
+          const errJson = (await resp.json()) as { detail?: string };
+          if (errJson.detail) detail = errJson.detail;
+        } catch {
+          // ignore
+        }
+        throw new Error(`Ошибка привязки к Mac: ${detail}`);
+      }
+      const body = (await resp.json()) as { ok: boolean; synced_at?: string; envelope: EncryptedEnvelope };
+      const pairRes = (await decryptBundleEnvelope(body.envelope, keyBytes)) as unknown as {
+        paired: boolean;
+        device_token: string;
+        device_key: string;
+        mac_device_id: string;
+        mac_name: string;
+        mac_host: string;
+        mac_mdns: string;
+        port: number;
+        stats?: SyncMergeStats;
+        bundle: SyncBundle;
+      };
+      const syncedAt = body.synced_at || utcNowIsoMs();
+      saveMacPairing({
+        mac_device_id: pairRes.mac_device_id || qrPayload.mac_device_id,
+        mac_name: pairRes.mac_name || qrPayload.mac_name || 'Mac',
+        mac_host: reachedHost || pairRes.mac_host || qrPayload.host,
+        mac_mdns: pairRes.mac_mdns || qrPayload.mdns || '',
+        port: pairRes.port || qrPayload.port,
+        device_token: pairRes.device_token,
+        device_key: pairRes.device_key,
+        paired_at: syncedAt,
+        last_sync_at: syncedAt,
+      });
+      const localState = await this.readStoreState(conn);
+      const merged = mergeSyncBundle(localState, pairRes.bundle);
+      await this.applyMergedState(conn, merged.next, merged.peerId, merged.peerName);
+      return merged.stats;
+    }
+
+    // Legacy single-session QR fallback
+    const envelope = await encryptBundleEnvelope(localBundle, keyBytes);
+    const { resp } = await this.tryEndpoints(hosts, qrPayload.port, '/api/sync/exchange', {
       method: 'POST',
       headers: {
         'Content-Type': 'application/json',
@@ -1357,6 +1508,53 @@ class LocalSqliteDataProvider {
     const merged = mergeSyncBundle(localState, macBundle);
     await this.applyMergedState(conn, merged.next, merged.peerId, merged.peerName);
     return merged.stats;
+  }
+
+  async autoSyncWithPairedMac(): Promise<{ stats: SyncMergeStats; syncedAt: string }> {
+    const pairing = getSavedMacPairing();
+    if (!pairing) {
+      throw new SyncRevokedError('Устройство ещё не привязано к Mac');
+    }
+    const conn = await this.ensureDb();
+    const localBundle = await this.exportBundleInternal(conn);
+    const keyBytes = b64uDecode(pairing.device_key);
+    const envelope = await encryptBundleEnvelope(localBundle, keyBytes);
+    const hosts = [pairing.mac_host, pairing.mac_mdns].filter(Boolean);
+
+    const { resp, host: reachedHost } = await this.tryEndpoints(
+      hosts,
+      pairing.port,
+      '/api/sync/exchange',
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${pairing.device_token}`,
+          'X-Device-Id': localBundle.device_id,
+        },
+        body: JSON.stringify(envelope),
+      }
+    );
+    if (resp.status === 401) {
+      clearMacPairing();
+      throw new SyncRevokedError('Доступ отозван на Mac. Привяжите телефон заново по QR.');
+    }
+    if (!resp.ok) {
+      throw new Error(`Ошибка автосинхронизации (HTTP ${resp.status})`);
+    }
+    const body = (await resp.json()) as { ok: boolean; synced_at?: string; envelope: EncryptedEnvelope };
+    const macBundle = await decryptBundleEnvelope(body.envelope, keyBytes);
+    const localState = await this.readStoreState(conn);
+    const merged = mergeSyncBundle(localState, macBundle);
+    await this.applyMergedState(conn, merged.next, merged.peerId, merged.peerName);
+
+    const syncedAt = body.synced_at || utcNowIsoMs();
+    saveMacPairing({
+      ...pairing,
+      mac_host: reachedHost || pairing.mac_host,
+      last_sync_at: syncedAt,
+    });
+    return { stats: merged.stats, syncedAt };
   }
 
   async exportSyncFile(passphrase = ''): Promise<boolean> {
@@ -1432,6 +1630,8 @@ class LocalSqliteDataProvider {
         last_peer_id: status.last_peer_id,
         last_peer_name: status.last_peer_name,
         schema_version: status.schema_version,
+        auto_sync_enabled: status.auto_sync_enabled,
+        auto_sync_port: status.auto_sync_port,
       },
     };
   }
