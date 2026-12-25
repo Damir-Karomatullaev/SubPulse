@@ -4,7 +4,13 @@ import sqlite3
 from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
 
-from app.database import count_subscriptions, count_templates, utc_now_iso
+from app.database import (
+    count_subscriptions,
+    count_templates,
+    get_local_device_id,
+    new_uuid,
+    utc_now_iso,
+)
 
 DEFAULT_TEMPLATES: List[Dict[str, Any]] = [
     {
@@ -347,17 +353,19 @@ def _insert_demo_rows(
 ) -> int:
     items = build_demo_subscriptions(reference_date)
     now = utc_now_iso()
+    device_id = get_local_device_id(conn)
     conn.executemany(
         """
         INSERT INTO subscriptions (
-            name, category, amount, currency, billing_cycle,
+            uuid, name, category, amount, currency, billing_cycle,
             next_billing_date, status, payment_method, color,
-            icon, url, notes, auto_renew, created_at, updated_at
+            icon, url, notes, auto_renew, created_at, updated_at, updated_by, deleted_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         """,
         [
             (
+                new_uuid(),
                 item["name"],
                 item["category"],
                 item["amount"],
@@ -373,6 +381,7 @@ def _insert_demo_rows(
                 1 if item["auto_renew"] else 0,
                 now,
                 now,
+                device_id,
             )
             for item in items
         ],
@@ -392,17 +401,19 @@ def seed_templates_if_empty(conn: sqlite3.Connection) -> int:
     if count_templates(conn) > 0:
         return 0
     now = utc_now_iso()
+    device_id = get_local_device_id(conn)
     conn.executemany(
         """
         INSERT INTO templates (
-            name, category, amount, currency, billing_cycle,
+            uuid, name, category, amount, currency, billing_cycle,
             color, icon, payment_method, url, notes,
-            sort_order, created_at, updated_at
+            sort_order, created_at, updated_at, updated_by, deleted_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         """,
         [
             (
+                new_uuid(),
                 tpl["name"],
                 tpl["category"],
                 float(tpl["amount"]),
@@ -416,6 +427,7 @@ def seed_templates_if_empty(conn: sqlite3.Connection) -> int:
                 idx,
                 now,
                 now,
+                device_id,
             )
             for idx, tpl in enumerate(DEFAULT_TEMPLATES)
         ],

@@ -20,6 +20,7 @@ from app.routes import (
     payments,
     settings,
     subscriptions,
+    sync,
     templates,
 )
 from app.seed import reset_demo_data, seed_if_empty, seed_templates_if_empty
@@ -90,6 +91,7 @@ app.include_router(payments.router, prefix="/api")
 app.include_router(settings.router, prefix="/api")
 app.include_router(currencies.router, prefix="/api")
 app.include_router(templates.router, prefix="/api")
+app.include_router(sync.router, prefix="/api")
 
 _static_dir = resolve_static_dir()
 if _static_dir is not None:

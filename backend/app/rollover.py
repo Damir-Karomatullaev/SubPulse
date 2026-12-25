@@ -7,6 +7,7 @@ from typing import Any, Dict, Optional
 from app.analytics import _occurrence_at_step, convert_currency
 from app.database import (
     fetch_subscription_by_id,
+    get_local_device_id,
     get_payment_by_subscription_and_date,
     get_settings,
     insert_payment_history,
@@ -30,11 +31,12 @@ def run_auto_rollover(
     rows = conn.execute(
         """
         SELECT * FROM subscriptions
-        WHERE status = 'active' AND auto_renew = 1 AND next_billing_date < ?
+        WHERE status = 'active' AND auto_renew = 1 AND deleted_at IS NULL AND next_billing_date < ?
         ORDER BY next_billing_date ASC, id ASC
         """,
         (today_iso,),
     ).fetchall()
+    device_id = get_local_device_id(conn)
 
     rolled_subscriptions = 0
     created_payments = 0
@@ -65,6 +67,7 @@ def run_auto_rollover(
             inserted = insert_payment_history(
                 conn,
                 subscription_id=sub["id"],
+                subscription_uuid=sub.get("uuid") or None,
                 subscription_name=sub["name"],
                 category=sub["category"],
                 color=sub["color"],
@@ -85,8 +88,8 @@ def run_auto_rollover(
         new_next_iso = new_next_date.isoformat()
         if new_next_iso != sub["next_billing_date"]:
             conn.execute(
-                "UPDATE subscriptions SET next_billing_date = ?, updated_at = ? WHERE id = ?",
-                (new_next_iso, utc_now_iso(), sub["id"]),
+                "UPDATE subscriptions SET next_billing_date = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+                (new_next_iso, utc_now_iso(), device_id, sub["id"]),
             )
             rolled_subscriptions += 1
 
@@ -127,6 +130,7 @@ def mark_subscription_paid(
     inserted = insert_payment_history(
         conn,
         subscription_id=sub["id"],
+        subscription_uuid=sub.get("uuid") or None,
         subscription_name=sub["name"],
         category=sub["category"],
         color=sub["color"],
@@ -156,8 +160,8 @@ def mark_subscription_paid(
         1,
     )
     conn.execute(
-        "UPDATE subscriptions SET next_billing_date = ?, updated_at = ? WHERE id = ?",
-        (next_date.isoformat(), utc_now_iso(), sub["id"]),
+        "UPDATE subscriptions SET next_billing_date = ?, updated_at = ?, updated_by = ? WHERE id = ?",
+        (next_date.isoformat(), utc_now_iso(), get_local_device_id(conn), sub["id"]),
     )
     updated_sub = fetch_subscription_by_id(conn, sub["id"])
     assert updated_sub is not None

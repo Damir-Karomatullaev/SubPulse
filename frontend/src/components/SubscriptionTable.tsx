@@ -4,6 +4,7 @@ import {
   AlertTriangle,
   ArrowDown,
   ArrowUp,
+  Check,
   CheckCircle2,
   ExternalLink,
   Loader2,
@@ -392,7 +393,134 @@ export const SubscriptionTable: React.FC<SubscriptionTableProps> = ({
             />
           )
         ) : (
-          <div className={`overflow-x-auto transition-opacity ${loading ? 'opacity-65' : 'opacity-100'}`}>
+          <>
+          {/* Mobile card layout (< md) */}
+          <div className={`divide-y divide-white/[0.06] md:hidden ${loading ? 'opacity-65' : 'opacity-100'}`}>
+            {items.map((sub) => {
+              const tone = getUrgencyTone(sub.days_until_billing, sub.status);
+              const urgencyBadge =
+                tone === 'overdue'
+                  ? 'bg-[#FF453A]/15 text-[#FF453A] ring-[#FF453A]/25'
+                  : tone === 'soon'
+                    ? 'bg-[#FF9F0A]/15 text-[#FF9F0A] ring-[#FF9F0A]/25'
+                    : tone === 'upcoming'
+                      ? 'bg-[#0A84FF]/15 text-[#64D2FF] ring-[#0A84FF]/25'
+                      : tone === 'paused'
+                        ? 'bg-white/[0.06] text-white/45 ring-white/[0.08]'
+                        : 'bg-white/[0.06] text-white/60 ring-white/[0.09]';
+              const isBusy = busyId === sub.id || markingPaidId === sub.id;
+              const isDueOrOverdue = sub.status === 'active' && sub.days_until_billing <= 0;
+              const isManualOverdue =
+                sub.status === 'active' && !sub.auto_renew && sub.days_until_billing < 0;
+
+              return (
+                <div
+                  key={`mob-${sub.id}`}
+                  className={`p-4 transition-opacity ${sub.status === 'paused' ? 'opacity-75' : ''}`}
+                >
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <ServiceBadge
+                        icon={sub.icon}
+                        color={sub.color}
+                        size="md"
+                        dimmed={sub.status === 'paused'}
+                      />
+                      <div className="min-w-0">
+                        <button
+                          type="button"
+                          onClick={() => onEdit(sub)}
+                          className="block truncate text-left text-[14px] font-semibold text-white/95"
+                        >
+                          {sub.name}
+                        </button>
+                        <div className="mt-0.5 flex flex-wrap items-center gap-1.5">
+                          <span className="rounded-md bg-white/[0.06] px-1.5 py-0.5 text-[10.5px] text-white/60">
+                            {sub.category}
+                          </span>
+                          <span
+                            className={`inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[10.5px] font-medium ring-1 ring-inset ${urgencyBadge}`}
+                          >
+                            {sub.status === 'paused'
+                              ? 'Пауза'
+                              : isManualOverdue
+                                ? `Просрочено ${Math.abs(sub.days_until_billing)} дн.`
+                                : formatRelativeDays(sub.days_until_billing)}
+                          </span>
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="shrink-0 text-right">
+                      <div className="tabular text-[14px] font-semibold text-white">
+                        {formatMoney(sub.amount, sub.currency, undefined, symbolMap)}
+                      </div>
+                      <div className="text-[11px] text-white/45">
+                        / {BILLING_CYCLE_SHORT[sub.billing_cycle]}
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="mt-3 flex items-center justify-between gap-2 border-t border-white/[0.05] pt-2.5 text-[11.5px] text-white/55">
+                    <span className="tabular">
+                      {formatShortDate(sub.next_billing_date)} ·{' '}
+                      <strong className="font-medium text-white/75">
+                        {formatMoney(sub.monthly_equivalent, baseCurrency, undefined, symbolMap)}/мес.
+                      </strong>
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      {isDueOrOverdue && (
+                        <button
+                          type="button"
+                          disabled={isBusy}
+                          onClick={() => void handleMarkPaid(sub)}
+                          aria-label={`Отметить оплаченной ${sub.name}`}
+                          className="inline-flex h-8 items-center gap-1 rounded-lg bg-[#30D158]/15 px-2.5 text-[11px] font-medium text-[#30D158] ring-1 ring-inset ring-[#30D158]/30 disabled:opacity-50"
+                        >
+                          <Check className="h-3.5 w-3.5" />
+                          Оплачено
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => void handleToggle(sub)}
+                        aria-label={sub.status === 'active' ? 'Пауза' : 'Возобновить'}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/[0.05] text-white/70 ring-1 ring-inset ring-white/[0.08] disabled:opacity-50"
+                      >
+                        {sub.status === 'active' ? (
+                          <Pause className="h-3.5 w-3.5" />
+                        ) : (
+                          <Play className="h-3.5 w-3.5" />
+                        )}
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => onEdit(sub)}
+                        aria-label={`Редактировать ${sub.name}`}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg bg-white/[0.05] text-white/70 ring-1 ring-inset ring-white/[0.08] disabled:opacity-50"
+                      >
+                        <Pencil className="h-3.5 w-3.5" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={isBusy}
+                        onClick={() => setConfirmDeleteSub(sub)}
+                        aria-label={`Удалить ${sub.name}`}
+                        className="flex h-8 w-8 items-center justify-center rounded-lg bg-[#FF453A]/10 text-[#FF6961] ring-1 ring-inset ring-[#FF453A]/20 disabled:opacity-50"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {/* Desktop table layout (>= md) */}
+          <div className={`hidden overflow-x-auto transition-opacity md:block ${loading ? 'opacity-65' : 'opacity-100'}`}>
             <table className="w-full min-w-[740px] border-collapse text-left">
               <thead>
                 <tr className="border-b border-white/[0.06] bg-white/[0.015] text-[11px] font-medium uppercase tracking-wider text-white/40">
@@ -627,6 +755,7 @@ export const SubscriptionTable: React.FC<SubscriptionTableProps> = ({
               </tbody>
             </table>
           </div>
+          </>
         )}
       </div>
 

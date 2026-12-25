@@ -9,7 +9,7 @@ import {
   Upload,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { dataClient } from '../data';
 import type { CsvImportResult } from '../types';
 
 interface CsvModalProps {
@@ -40,7 +40,7 @@ export const CsvModal: React.FC<CsvModalProps> = ({
   const handleExport = async () => {
     setExporting(true);
     try {
-      const saved = await api.exportCsv();
+      const saved = await dataClient.exportCsv();
       if (saved) {
         onNotify('success', 'Экспорт завершён', 'Файл CSV с подписками сохранён.');
       }
@@ -58,7 +58,7 @@ export const CsvModal: React.FC<CsvModalProps> = ({
   const handleDownloadTemplate = async () => {
     setDownloadingTemplate(true);
     try {
-      const saved = await api.downloadTemplateCsv();
+      const saved = await dataClient.downloadTemplateCsv();
       if (saved) {
         onNotify('info', 'Шаблон скачан', 'Заполните строки и загрузите файл обратно.');
       }
@@ -83,7 +83,7 @@ export const CsvModal: React.FC<CsvModalProps> = ({
     setResult(null);
     setUploading(true);
     try {
-      const importResult = await api.importCsv(file);
+      const importResult = await dataClient.importCsv(file);
       setResult(importResult);
       await onImported(importResult);
       if (importResult.imported > 0) {

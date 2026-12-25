@@ -320,3 +320,61 @@ export interface ToastItem {
   title: string;
   description?: string;
 }
+
+export interface SyncMergeStats {
+  settings_updated: number;
+  currencies_applied: number;
+  currencies_skipped: number;
+  templates_applied: number;
+  templates_skipped: number;
+  subscriptions_applied: number;
+  subscriptions_skipped: number;
+  payments_applied: number;
+  payments_skipped: number;
+  payments_deduplicated: number;
+  conflicts_resolved: number;
+}
+
+export interface SyncSessionPublicStatus {
+  active: boolean;
+  host: string;
+  port: number;
+  expires_at: string;
+  last_exchange_at: string;
+  last_exchange_stats: SyncMergeStats | null;
+}
+
+export interface SyncStatusResponse {
+  device_id: string;
+  device_name: string;
+  last_sync_at: string;
+  last_peer_id: string;
+  last_peer_name: string;
+  schema_version: number;
+  session: SyncSessionPublicStatus;
+}
+
+export interface SyncQrPayload {
+  v: number;
+  host: string;
+  port: number;
+  token: string;
+  key: string;
+  mac_device_id: string;
+  expires_at: string;
+}
+
+export interface SyncSessionStartResponse {
+  active: boolean;
+  host: string;
+  port: number;
+  expires_at: string;
+  ttl_seconds: number;
+  qr_payload: SyncQrPayload;
+}
+
+export interface SyncImportFileResponse {
+  ok: boolean;
+  stats: SyncMergeStats;
+  state: Omit<SyncStatusResponse, 'session'>;
+}

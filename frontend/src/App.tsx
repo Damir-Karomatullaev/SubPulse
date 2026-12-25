@@ -8,10 +8,13 @@ import {
   Plus,
   RefreshCw,
 } from 'lucide-react';
-import { api } from './api/client';
+import { dataClient } from './data';
+import { isAndroidNative, rescheduleBillingNotifications } from './data/notifications';
+import { loadNotificationPrefs } from './components/NotificationsPanel';
 import { CalendarView } from './components/CalendarView';
 import { CsvModal } from './components/CsvModal';
 import { HistoryView } from './components/HistoryView';
+import { MobileBottomNav } from './components/MobileBottomNav';
 import { OverviewBuilder } from './components/OverviewBuilder';
 import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
@@ -137,7 +140,7 @@ export const App: React.FC = () => {
   const fetchFiltered = useCallback(async (activeFilters: SubscriptionFilters) => {
     setTableLoading(true);
     try {
-      const res = await api.getSubscriptions(activeFilters);
+      const res = await dataClient.getSubscriptions(activeFilters);
       setFilteredSubscriptions(res.items);
       setFilteredTotal(res.total);
     } finally {
@@ -148,7 +151,7 @@ export const App: React.FC = () => {
   const fetchPayments = useCallback(async (month: string) => {
     setPaymentsLoading(true);
     try {
-      const res = await api.getPayments(month || undefined);
+      const res = await dataClient.getPayments(month || undefined);
       setPayments(res);
     } catch (err) {
       pushToast(
@@ -181,17 +184,17 @@ export const App: React.FC = () => {
           templatesRes,
           layoutRes,
         ] = await Promise.all([
-          api.getDashboardSummary(),
-          api.getSettings(),
-          api.getSubscriptions({
+          dataClient.getDashboardSummary(),
+          dataClient.getSettings(),
+          dataClient.getSubscriptions({
             status: 'all',
             sort_by: 'next_billing_date',
             sort_dir: 'asc',
           }),
-          api.getSubscriptions(currentFilters),
-          api.getCurrencies(),
-          api.getTemplates(),
-          api.getDashboardLayout(),
+          dataClient.getSubscriptions(currentFilters),
+          dataClient.getCurrencies(),
+          dataClient.getTemplates(),
+          dataClient.getDashboardLayout(),
         ]);
 
         setSummary(summaryRes);
@@ -241,7 +244,7 @@ export const App: React.FC = () => {
   // Dedicated live refresh for currencies so usage counts are never stale
   const refreshCurrencies = useCallback(async () => {
     try {
-      const res = await api.getCurrencies();
+      const res = await dataClient.getCurrencies();
       setCurrencies(res.items);
       setSettings((prev) => ({
         ...prev,
@@ -259,6 +262,14 @@ export const App: React.FC = () => {
     void loadAll({ filtersOverride: DEFAULT_FILTERS });
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
+
+  // Automatically keep Android local charge notifications in sync with SQLite data
+  useEffect(() => {
+    if (!isAndroidNative() || initialLoading) return;
+    void rescheduleBillingNotifications(allSubscriptions, loadNotificationPrefs()).catch(() => {
+      // Ignore permission denials during background sync
+    });
+  }, [allSubscriptions, initialLoading]);
 
   // Always refetch currencies when opening Settings tab so dependency counts stay fresh
   useEffect(() => {
@@ -329,10 +340,10 @@ export const App: React.FC = () => {
     editingId?: number
   ) => {
     if (editingId !== undefined) {
-      await api.updateSubscription(editingId, payload);
+      await dataClient.updateSubscription(editingId, payload);
       pushToast('success', 'Подписка обновлена', `«${payload.name}» сохранена.`);
     } else {
-      await api.createSubscription(payload);
+      await dataClient.createSubscription(payload);
       pushToast('success', 'Подписка добавлена', `«${payload.name}» добавлена в трекер.`);
     }
     await loadAll({ silent: true });
@@ -340,7 +351,7 @@ export const App: React.FC = () => {
 
   const handleToggleStatus = async (sub: Subscription) => {
     try {
-      const updated = await api.toggleSubscriptionStatus(sub.id);
+      const updated = await dataClient.toggleSubscriptionStatus(sub.id);
       await loadAll({ silent: true });
       pushToast(
         'info',
@@ -358,7 +369,7 @@ export const App: React.FC = () => {
 
   const handleMarkPaid = async (sub: Subscription) => {
     try {
-      const res = await api.markSubscriptionPaid(sub.id);
+      const res = await dataClient.markSubscriptionPaid(sub.id);
       await loadAll({ silent: true });
       if (payments !== null && activeTab !== 'history') {
         void fetchPayments(historyMonth);
@@ -380,7 +391,7 @@ export const App: React.FC = () => {
 
   const handleDeletePayment = async (id: number) => {
     try {
-      await api.deletePayment(id);
+      await dataClient.deletePayment(id);
       await fetchPayments(historyMonth);
       pushToast('success', 'Запись удалена', 'Запись об оплате удалена из истории.');
     } catch (err) {
@@ -394,7 +405,7 @@ export const App: React.FC = () => {
 
   const handleDeleteSubscription = async (sub: Subscription) => {
     try {
-      await api.deleteSubscription(sub.id);
+      await dataClient.deleteSubscription(sub.id);
       await loadAll({ silent: true });
       pushToast('success', 'Подписка удалена', `«${sub.name}» удалена из списка.`);
     } catch (err) {
@@ -412,7 +423,7 @@ export const App: React.FC = () => {
 
   const handleSaveSettings = async (payload: Partial<AppSettings>) => {
     const prevBase = settings.base_currency;
-    await api.updateSettings(payload);
+    await dataClient.updateSettings(payload);
     if (payload.base_currency && payload.base_currency !== prevBase) {
       setDisplayCurrency(payload.base_currency);
     }
@@ -422,7 +433,7 @@ export const App: React.FC = () => {
 
   const handleResetDemo = async () => {
     try {
-      const res = await api.resetDemo();
+      const res = await dataClient.resetDemo();
       setFilters(DEFAULT_FILTERS);
       await loadAll({ silent: true, filtersOverride: DEFAULT_FILTERS });
       pushToast(
@@ -441,7 +452,7 @@ export const App: React.FC = () => {
 
   // Currency CRUD & Auto-refresh
   const handleCreateCurrency = async (payload: CurrencyCreatePayload) => {
-    const created = await api.createCurrency(payload);
+    const created = await dataClient.createCurrency(payload);
     await loadAll({ silent: true });
     return created;
   };
@@ -450,13 +461,13 @@ export const App: React.FC = () => {
     code: string,
     payload: CurrencyUpdatePayload
   ) => {
-    const updated = await api.updateCurrency(code, payload);
+    const updated = await dataClient.updateCurrency(code, payload);
     await loadAll({ silent: true });
     return updated;
   };
 
   const handleDeleteCurrency = async (code: string, rebindTemplates = false) => {
-    await api.deleteCurrency(code, rebindTemplates);
+    await dataClient.deleteCurrency(code, rebindTemplates);
     const nextFilters =
       filters.currency === code ? { ...filters, currency: '' } : filters;
     if (filters.currency === code) {
@@ -468,16 +479,16 @@ export const App: React.FC = () => {
   const handleRefreshRates = async (
     overrideManual = false
   ): Promise<RatesRefreshResponse> => {
-    const res = await api.refreshRates(overrideManual);
+    const res = await dataClient.refreshRates(overrideManual);
     await loadAll({ silent: true });
     return res;
   };
 
   // Template CRUD
   const handleCreateTemplate = async (payload: TemplatePayload) => {
-    const created = await api.createTemplate(payload);
+    const created = await dataClient.createTemplate(payload);
     setTemplates((prev) => [...prev, created]);
-    const refreshedCurrencies = await api.getCurrencies().catch(() => null);
+    const refreshedCurrencies = await dataClient.getCurrencies().catch(() => null);
     if (refreshedCurrencies) setCurrencies(refreshedCurrencies.items);
     return created;
   };
@@ -486,17 +497,17 @@ export const App: React.FC = () => {
     id: number,
     payload: Partial<TemplatePayload>
   ) => {
-    const updated = await api.updateTemplate(id, payload);
+    const updated = await dataClient.updateTemplate(id, payload);
     setTemplates((prev) => prev.map((t) => (t.id === id ? updated : t)));
-    const refreshedCurrencies = await api.getCurrencies().catch(() => null);
+    const refreshedCurrencies = await dataClient.getCurrencies().catch(() => null);
     if (refreshedCurrencies) setCurrencies(refreshedCurrencies.items);
     return updated;
   };
 
   const handleDeleteTemplate = async (id: number) => {
-    await api.deleteTemplate(id);
+    await dataClient.deleteTemplate(id);
     setTemplates((prev) => prev.filter((t) => t.id !== id));
-    const refreshedCurrencies = await api.getCurrencies().catch(() => null);
+    const refreshedCurrencies = await dataClient.getCurrencies().catch(() => null);
     if (refreshedCurrencies) setCurrencies(refreshedCurrencies.items);
   };
 
@@ -505,7 +516,7 @@ export const App: React.FC = () => {
     (nextWidgets: DashboardWidgetConfig[]) => {
       const previous = dashboardLayout;
       setDashboardLayout(nextWidgets);
-      void api
+      void dataClient
         .saveDashboardLayout(nextWidgets)
         .then((res) => {
           if (res.widgets && res.widgets.length > 0) {
@@ -525,7 +536,7 @@ export const App: React.FC = () => {
   );
 
   const handleResetLayout = useCallback(() => {
-    void api
+    void dataClient
       .resetDashboardLayout()
       .then((res) => {
         setDashboardLayout(
@@ -745,7 +756,7 @@ export const App: React.FC = () => {
         </header>
 
         {/* Page content */}
-        <div className="mx-auto w-full max-w-[1400px] flex-1 px-4 py-6 sm:px-6 lg:px-8">
+        <div className="mx-auto w-full max-w-[1400px] flex-1 px-4 py-6 pb-24 sm:px-6 lg:px-8 lg:pb-6">
           {/* Backend unreachable error banner */}
           {backendError && (
             <div
@@ -863,6 +874,7 @@ export const App: React.FC = () => {
               settings={settings}
               currencies={currencies}
               templates={templates}
+              subscriptions={allSubscriptions}
               monthlyTotal={realMonthlyTotal}
               subscriptionsCount={allSubscriptions.length}
               onSave={handleSaveSettings}
@@ -875,10 +887,17 @@ export const App: React.FC = () => {
               onUpdateTemplate={handleUpdateTemplate}
               onDeleteTemplate={handleDeleteTemplate}
               onNotify={pushToast}
+              onDataChanged={() => loadAll({ silent: true })}
             />
           )}
         </div>
       </main>
+
+      <MobileBottomNav
+        activeTab={activeTab}
+        overdueCount={overdueCount}
+        onSelectTab={handleSelectTab}
+      />
 
       {/* Add / Edit Subscription Modal */}
       <SubscriptionModal

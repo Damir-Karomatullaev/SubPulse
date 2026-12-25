@@ -37,6 +37,17 @@ packaging/dist/
 packaging/SubPulse.iconset/
 .pyinstaller-cache/
 
+# Android builds, signing keys & sync snapshots
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.apk
+*.aab
+*.jks
+*.keystore
+*.subpulse-sync
+
 # Environment & secrets
 .env
 .env.*

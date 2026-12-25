@@ -18,7 +18,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { api } from '../api/client';
+import { dataClient } from '../data';
 import type {
   AppSettings,
   Currency,
@@ -43,12 +43,15 @@ import {
   formatMoney,
   getCurrencySymbol,
 } from '../utils/format';
+import { NotificationsPanel } from './NotificationsPanel';
+import { SyncPanel } from './SyncPanel';
 import { TemplatesManager } from './TemplatesManager';
 
 interface SettingsViewProps {
   settings: AppSettings;
   currencies: CurrencyItem[];
   templates: SubscriptionTemplate[];
+  subscriptions?: import('../types').Subscription[];
   monthlyTotal: number;
   subscriptionsCount: number;
   onSave: (payload: Partial<AppSettings>) => Promise<void>;
@@ -67,6 +70,7 @@ interface SettingsViewProps {
   ) => Promise<SubscriptionTemplate>;
   onDeleteTemplate: (id: number) => Promise<void>;
   onNotify: (type: ToastItem['type'], title: string, description?: string) => void;
+  onDataChanged?: () => Promise<void> | void;
 }
 
 interface CurrencyRowDraft {
@@ -86,6 +90,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   settings,
   currencies,
   templates,
+  subscriptions = [],
   monthlyTotal,
   subscriptionsCount,
   onSave,
@@ -98,6 +103,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   onUpdateTemplate,
   onDeleteTemplate,
   onNotify,
+  onDataChanged,
 }) => {
   const [baseCurrency, setBaseCurrency] = useState<Currency>(settings.base_currency);
   const [budgetInput, setBudgetInput] = useState(String(settings.monthly_budget));
@@ -429,7 +435,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       });
 
       try {
-        const res = await api.lookupCurrencyRate(code);
+        const res = await dataClient.lookupCurrencyRate(code);
         if (reqId !== lookupReqIdRef.current) return;
         const formattedRate = String(Number(res.rate_to_base.toFixed(6)));
         setNewRate(formattedRate);
@@ -1334,6 +1340,12 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
         onDeleteTemplate={onDeleteTemplate}
         onNotify={onNotify}
       />
+
+      {/* Cross-device Sync (Wi-Fi QR & .subpulse-sync snapshots) */}
+      <SyncPanel onNotify={onNotify} onDataChanged={onDataChanged} />
+
+      {/* Local Charge Notifications (Android) */}
+      <NotificationsPanel subscriptions={subscriptions} onNotify={onNotify} />
 
       {/* Demo data / database section */}
       <div className="glass-panel rounded-2xl p-6">

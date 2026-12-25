@@ -119,6 +119,12 @@ class BackendRunner:
             if self._stopped:
                 return
             self._stopped = True
+        try:
+            from app.sync import sync_session_manager
+
+            sync_session_manager.stop_session()
+        except Exception:
+            pass
         if self.server is not None:
             self.logger.info("Stopping uvicorn...")
             self.server.should_exit = True
@@ -160,6 +166,30 @@ class DesktopBridge:
             return {"saved": True, "path": str(out_path)}
         except Exception as exc:
             self._logger.exception("Failed saving CSV: %s", exc)
+            return {"saved": False, "error": str(exc)}
+
+    def save_file(
+        self, filename: str, content: str, file_type_label: str = "SubPulse Sync (*.subpulse-sync)"
+    ) -> Dict[str, Any]:
+        import webview
+
+        if self._window is None:
+            return {"saved": False, "error": "Окно приложения недоступно."}
+        try:
+            result = self._window.create_file_dialog(
+                webview.SAVE_DIALOG,
+                save_filename=filename or "subpulse-backup.subpulse-sync",
+                file_types=(file_type_label, "All files (*.*)"),
+            )
+            if not result:
+                return {"saved": False, "canceled": True}
+            target = result[0] if isinstance(result, (list, tuple)) else str(result)
+            out_path = Path(target)
+            out_path.write_text(content, encoding="utf-8")
+            self._logger.info("Saved sync snapshot to %s", out_path)
+            return {"saved": True, "path": str(out_path)}
+        except Exception as exc:
+            self._logger.exception("Failed saving file: %s", exc)
             return {"saved": False, "error": str(exc)}
 
 

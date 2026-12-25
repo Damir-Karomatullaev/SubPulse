@@ -10,6 +10,7 @@ from app.database import (
     db_session,
     delete_currency,
     get_currency,
+    get_local_device_id,
     get_settings,
     list_currencies,
     save_rates_metadata,
@@ -251,8 +252,8 @@ def remove_currency(
             settings = get_settings(conn)
             base_currency = str(settings["base_currency"])
             cur = conn.execute(
-                "UPDATE templates SET currency = ?, updated_at = ? WHERE UPPER(currency) = ?",
-                (base_currency, utc_now_iso(), normalized),
+                "UPDATE templates SET currency = ?, updated_at = ?, updated_by = ? WHERE UPPER(currency) = ? AND deleted_at IS NULL",
+                (base_currency, utc_now_iso(), get_local_device_id(conn), normalized),
             )
             rebound_count = int(cur.rowcount or 0)
             rebound_to = base_currency

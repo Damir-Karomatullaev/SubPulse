@@ -16,7 +16,10 @@ from app.database import (
     fetch_all_subscriptions,
     fetch_subscription_by_id,
     get_currency_codes,
+    get_local_device_id,
     get_settings,
+    new_uuid,
+    soft_delete_subscription,
     utc_now_iso,
 )
 from app.models import (
@@ -63,16 +66,18 @@ _SORT_KEY_MAP: Dict[str, Callable[[Dict[str, Any]], Any]] = {
 
 def _insert_subscription(conn: Any, payload: SubscriptionCreate) -> Dict[str, Any]:
     now = utc_now_iso()
+    device_id = get_local_device_id(conn)
     cursor = conn.execute(
         """
         INSERT INTO subscriptions (
-            name, category, amount, currency, billing_cycle,
+            uuid, name, category, amount, currency, billing_cycle,
             next_billing_date, status, payment_method, color,
-            icon, url, notes, auto_renew, created_at, updated_at
+            icon, url, notes, auto_renew, created_at, updated_at, updated_by, deleted_at
         )
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
         """,
         (
+            new_uuid(),
             payload.name,
             payload.category,
             payload.amount,
@@ -88,6 +93,7 @@ def _insert_subscription(conn: Any, payload: SubscriptionCreate) -> Dict[str, An
             1 if payload.auto_renew else 0,
             now,
             now,
+            device_id,
         ),
     )
     created = fetch_subscription_by_id(conn, int(cursor.lastrowid))
@@ -284,10 +290,12 @@ def update_subscription(
                     values.append(value)
             columns.append("updated_at = ?")
             values.append(utc_now_iso())
+            columns.append("updated_by = ?")
+            values.append(get_local_device_id(conn))
             values.append(subscription_id)
 
             conn.execute(
-                f"UPDATE subscriptions SET {', '.join(columns)} WHERE id = ?",
+                f"UPDATE subscriptions SET {', '.join(columns)} WHERE id = ? AND deleted_at IS NULL",
                 tuple(values),
             )
             updated = fetch_subscription_by_id(conn, subscription_id)
@@ -302,10 +310,8 @@ def update_subscription(
 @router.delete("/{subscription_id}", response_model=DeleteResponse)
 def delete_subscription(subscription_id: int) -> DeleteResponse:
     with db_session() as conn:
-        cursor = conn.execute(
-            "DELETE FROM subscriptions WHERE id = ?", (subscription_id,)
-        )
-    if cursor.rowcount == 0:
+        deleted = soft_delete_subscription(conn, subscription_id)
+    if not deleted:
         raise HTTPException(
             status_code=status.HTTP_404_NOT_FOUND,
             detail="Подписка не найдена",
@@ -326,8 +332,8 @@ def toggle_subscription_status(subscription_id: int) -> Dict[str, Any]:
             )
         new_status = "paused" if existing["status"] == "active" else "active"
         conn.execute(
-            "UPDATE subscriptions SET status = ?, updated_at = ? WHERE id = ?",
-            (new_status, utc_now_iso(), subscription_id),
+            "UPDATE subscriptions SET status = ?, updated_at = ?, updated_by = ? WHERE id = ? AND deleted_at IS NULL",
+            (new_status, utc_now_iso(), get_local_device_id(conn), subscription_id),
         )
         updated = fetch_subscription_by_id(conn, subscription_id)
         settings = get_settings(conn)

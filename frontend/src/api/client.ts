@@ -19,6 +19,9 @@ import type {
   SubscriptionPayload,
   SubscriptionTemplate,
   SubscriptionsListResponse,
+  SyncImportFileResponse,
+  SyncSessionStartResponse,
+  SyncStatusResponse,
   TemplateListResponse,
   TemplatePayload,
 } from '../types';
@@ -28,6 +31,11 @@ interface PyWebViewBridge {
     save_csv?: (
       filename: string,
       content: string
+    ) => Promise<{ saved: boolean; canceled?: boolean; path?: string; error?: string }>;
+    save_file?: (
+      filename: string,
+      content: string,
+      fileTypeLabel?: string
     ) => Promise<{ saved: boolean; canceled?: boolean; path?: string; error?: string }>;
   };
 }
@@ -348,6 +356,64 @@ export const api = {
   resetDashboardLayout(): Promise<DashboardLayoutResponse> {
     return request<DashboardLayoutResponse>('/api/dashboard/layout/reset', {
       method: 'POST',
+    });
+  },
+
+  // Sync (Wi-Fi QR & .subpulse-sync file snapshots)
+  getSyncStatus(): Promise<SyncStatusResponse> {
+    return request<SyncStatusResponse>('/api/sync/status');
+  },
+
+  startSyncSession(ttlSeconds = 300): Promise<SyncSessionStartResponse> {
+    return request<SyncSessionStartResponse>('/api/sync/session/start', {
+      method: 'POST',
+      body: JSON.stringify({ ttl_seconds: ttlSeconds, start_listener: true }),
+    });
+  },
+
+  stopSyncSession(): Promise<{ active: boolean }> {
+    return request<{ active: boolean }>('/api/sync/session/stop', {
+      method: 'POST',
+    });
+  },
+
+  async exportSyncFile(passphrase = ''): Promise<boolean> {
+    const data = await request<Record<string, unknown>>('/api/sync/export-file', {
+      method: 'POST',
+      body: JSON.stringify({ passphrase }),
+    });
+    const text = JSON.stringify(data, null, 2);
+    const filename = 'subpulse-backup.subpulse-sync';
+
+    const bridge = window.pywebview?.api;
+    if (bridge && typeof bridge.save_file === 'function') {
+      const res = await bridge.save_file(filename, text, 'SubPulse Sync (*.subpulse-sync)');
+      if (res?.canceled) return false;
+      if (!res?.saved) {
+        throw new ApiError(res?.error || 'Не удалось сохранить снимок на диск.');
+      }
+      return true;
+    }
+
+    const blob = new Blob([text], { type: 'application/json;charset=utf-8' });
+    const objectUrl = URL.createObjectURL(blob);
+    const anchor = document.createElement('a');
+    anchor.href = objectUrl;
+    anchor.download = filename;
+    document.body.appendChild(anchor);
+    anchor.click();
+    anchor.remove();
+    window.setTimeout(() => URL.revokeObjectURL(objectUrl), 1000);
+    return true;
+  },
+
+  importSyncFile(
+    snapshot: Record<string, unknown>,
+    passphrase = ''
+  ): Promise<SyncImportFileResponse> {
+    return request<SyncImportFileResponse>('/api/sync/import-file', {
+      method: 'POST',
+      body: JSON.stringify({ snapshot, passphrase }),
     });
   },
 };
