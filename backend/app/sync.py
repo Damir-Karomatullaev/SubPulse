@@ -14,8 +14,10 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from cryptography.hazmat.primitives import hashes
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import ec
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+from cryptography.hazmat.primitives.kdf.hkdf import HKDF
 from cryptography.hazmat.primitives.kdf.pbkdf2 import PBKDF2HMAC
 
 from app.database import (
@@ -34,6 +36,8 @@ SYNC_SCHEMA_VERSION = 1
 SYNC_SNAPSHOT_FORMAT = "subpulse-sync"
 DEFAULT_SESSION_TTL_SECONDS = 300
 DEFAULT_AUTO_SYNC_PORT = 47821
+DEFAULT_PAIR_MAX_ATTEMPTS = 5
+PAIR_HKDF_INFO = b"subpulse-pair-v2"
 TOMBSTONE_GC_DAYS = 90
 _PBKDF2_ITERATIONS = 200_000
 
@@ -44,6 +48,50 @@ class SyncCryptoError(ValueError):
 
 class SyncAuthError(PermissionError):
     """Raised when a sync session token is missing, invalid, or expired."""
+
+
+class SyncRateLimitError(PermissionError):
+    """Raised when too many invalid pairing code attempts occur."""
+
+
+def normalize_pair_code(raw: str) -> str:
+    return "".join(ch for ch in str(raw or "") if ch.isdigit())
+
+
+def format_pair_code(code: str) -> str:
+    digits = normalize_pair_code(code)
+    if len(digits) == 6:
+        return f"{digits[:3]}-{digits[3:]}"
+    return digits
+
+
+def generate_ecdh_p256_keypair() -> Tuple[ec.EllipticCurvePrivateKey, str]:
+    priv = ec.generate_private_key(ec.SECP256R1())
+    pub_raw = priv.public_key().public_bytes(
+        encoding=serialization.Encoding.X962,
+        format=serialization.PublicFormat.UncompressedPoint,
+    )
+    return priv, _b64u_encode(pub_raw)
+
+
+def derive_ecdh_pairing_key(
+    mac_priv: ec.EllipticCurvePrivateKey,
+    client_pub_b64u: str,
+    pair_code: str,
+) -> bytes:
+    try:
+        client_raw = _b64u_decode(client_pub_b64u)
+        client_pub = ec.EllipticCurvePublicKey.from_encoded_point(ec.SECP256R1(), client_raw)
+        shared = mac_priv.exchange(ec.ECDH(), client_pub)
+    except Exception as exc:
+        raise SyncCryptoError("Некорректный открытый ключ ECDH P-256") from exc
+    salt = normalize_pair_code(pair_code).encode("utf-8")
+    return HKDF(
+        algorithm=hashes.SHA256(),
+        length=32,
+        salt=salt,
+        info=PAIR_HKDF_INFO,
+    ).derive(shared)
 
 
 def _b64u_encode(raw: bytes) -> str:
@@ -1017,6 +1065,11 @@ class SyncSessionManager:
         # Ephemeral one-time pairing / legacy session state
         self._token: Optional[str] = None
         self._key_bytes: Optional[bytes] = None
+        self._pair_code: Optional[str] = None
+        self._attempts_left: int = 0
+        self._mac_ecdh_priv: Optional[ec.EllipticCurvePrivateKey] = None
+        self._mac_ecdh_pub_b64u: str = ""
+        self._handshake_token: Optional[str] = None
         self._expires_at_mono: float = 0.0
         self._expires_at_iso: str = ""
         # Shared isolated LAN listener state
@@ -1032,6 +1085,11 @@ class SyncSessionManager:
     def _clear_ephemeral_locked(self) -> None:
         self._token = None
         self._key_bytes = None
+        self._pair_code = None
+        self._attempts_left = 0
+        self._mac_ecdh_priv = None
+        self._mac_ecdh_pub_b64u = ""
+        self._handshake_token = None
         self._expires_at_mono = 0.0
         self._expires_at_iso = ""
 
@@ -1094,6 +1152,7 @@ class SyncSessionManager:
                 "mdns": detect_mdns_hostname(),
                 "port": self._port if running else 0,
                 "expires_at": self._expires_at_iso if eph_active else "",
+                "attempts_left": self._attempts_left if eph_active else 0,
                 "last_exchange_at": self._last_exchange_at,
                 "last_exchange_stats": self._last_exchange_stats,
                 "last_paired_device_name": self._last_paired_device_name,
@@ -1152,12 +1211,19 @@ class SyncSessionManager:
         with self._lock:
             token = _b64u_encode(secrets.token_bytes(32))
             key_bytes = secrets.token_bytes(32)
+            pair_code = f"{secrets.randbelow(1_000_000):06d}"
+            mac_priv, mac_pub_b64u = generate_ecdh_p256_keypair()
             expires_at_iso = (
                 datetime.now(timezone.utc) + timedelta(seconds=ttl)
             ).isoformat(timespec="milliseconds")
 
             self._token = token
             self._key_bytes = key_bytes
+            self._pair_code = pair_code
+            self._attempts_left = DEFAULT_PAIR_MAX_ATTEMPTS
+            self._mac_ecdh_priv = mac_priv
+            self._mac_ecdh_pub_b64u = mac_pub_b64u
+            self._handshake_token = None
             self._expires_at_mono = time.monotonic() + ttl
             self._expires_at_iso = expires_at_iso
 
@@ -1169,6 +1235,7 @@ class SyncSessionManager:
                 host = detect_lan_ip()
 
             mdns = detect_mdns_hostname()
+            pair_uri = f"sp://{host}:{port}/{pair_code}"
             qr_payload = {
                 "v": 2 if mode == "pair" else SYNC_SCHEMA_VERSION,
                 "mode": mode,
@@ -1187,6 +1254,10 @@ class SyncSessionManager:
                 "host": host,
                 "mdns": mdns,
                 "port": port,
+                "pair_code": pair_code,
+                "pair_code_display": format_pair_code(pair_code),
+                "pair_uri": pair_uri,
+                "attempts_left": DEFAULT_PAIR_MAX_ATTEMPTS,
                 "expires_at": expires_at_iso,
                 "ttl_seconds": ttl,
                 "qr_payload": qr_payload,
@@ -1213,6 +1284,19 @@ class SyncSessionManager:
             with db_session() as conn:
                 device_id = get_local_device_id(conn)
             return {"ok": True, "v": SYNC_SCHEMA_VERSION, "mac_device_id": device_id}
+
+        @sync_app.post("/api/sync/pair/init")
+        def sync_pair_init_lan(payload: Dict[str, Any]) -> Dict[str, Any]:
+            pair_code = str(payload.get("pair_code") or "")
+            client_pub = str(payload.get("client_pub") or "")
+            try:
+                return manager.handle_pair_init(pair_code, client_pub)
+            except SyncRateLimitError as exc:
+                raise HTTPException(status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)) from exc
+            except SyncAuthError as exc:
+                raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)) from exc
+            except SyncCryptoError as exc:
+                raise HTTPException(status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)) from exc
 
         @sync_app.post("/api/sync/pair/complete")
         def sync_pair_complete_lan(
@@ -1273,16 +1357,68 @@ class SyncSessionManager:
         self._thread = thread
         thread.start()
 
+    def handle_pair_init(self, pair_code: str, client_pub_b64u: str) -> Dict[str, Any]:
+        """ECDH P-256 handshake authenticated by short 6-digit pairing code (with brute-force limit)."""
+        submitted = normalize_pair_code(pair_code)
+        with self._lock:
+            if not self._pair_code or not self._mac_ecdh_priv:
+                raise SyncAuthError("Сессия привязки не активна. Сгенерируйте новый код на Mac.")
+            if time.monotonic() >= self._expires_at_mono:
+                self._clear_ephemeral_locked()
+                if not self._persistent:
+                    self._stop_listener_locked()
+                raise SyncAuthError("Срок действия кода привязки истёк.")
+            if self._attempts_left <= 0:
+                self._clear_ephemeral_locked()
+                if not self._persistent:
+                    self._stop_listener_locked()
+                raise SyncRateLimitError("Превышено число попыток. Сгенерируйте новый код на Mac.")
+            if len(submitted) != 6 or not hmac.compare_digest(submitted, self._pair_code):
+                self._attempts_left -= 1
+                left = self._attempts_left
+                if left <= 0:
+                    self._clear_ephemeral_locked()
+                    if not self._persistent:
+                        self._stop_listener_locked()
+                    raise SyncRateLimitError(
+                        "Превышено число попыток — код аннулирован. Создайте новый на Mac."
+                    )
+                raise SyncAuthError(f"Неверный код привязки. Осталось попыток: {left}.")
+
+            session_key = derive_ecdh_pairing_key(self._mac_ecdh_priv, client_pub_b64u, self._pair_code)
+            handshake_token = _b64u_encode(secrets.token_bytes(32))
+            self._key_bytes = session_key
+            self._handshake_token = handshake_token
+            mac_pub_b64u = self._mac_ecdh_pub_b64u
+
+        with db_session() as conn:
+            st = get_sync_state(conn)
+            mac_device_id = st["device_id"]
+            mac_name = st["device_name"]
+
+        return {
+            "ok": True,
+            "mac_pub": mac_pub_b64u,
+            "handshake_token": handshake_token,
+            "mac_device_id": mac_device_id,
+            "mac_name": mac_name,
+            "mac_mdns": detect_mdns_hostname(),
+        }
+
     def _validate_ephemeral_token_and_get_key(self, token: str) -> bytes:
         with self._lock:
-            if not self._token or not self._key_bytes:
+            if not self._key_bytes:
                 raise SyncAuthError("Сессия синхронизации не активна")
             if time.monotonic() >= self._expires_at_mono:
                 self._clear_ephemeral_locked()
                 if not self._persistent:
                     self._stop_listener_locked()
                 raise SyncAuthError("Срок действия QR-сессии истёк")
-            if not token or not hmac.compare_digest(token, self._token):
+            valid_legacy = bool(self._token and token and hmac.compare_digest(token, self._token))
+            valid_ecdh = bool(
+                self._handshake_token and token and hmac.compare_digest(token, self._handshake_token)
+            )
+            if not (valid_legacy or valid_ecdh):
                 raise SyncAuthError("Неверный токен синхронизации")
             return self._key_bytes
 

@@ -351,6 +351,7 @@ export interface SyncSessionPublicStatus {
   mdns?: string;
   port: number;
   expires_at: string;
+  attempts_left?: number;
   last_exchange_at: string;
   last_exchange_stats: SyncMergeStats | null;
   last_paired_device_name?: string;
@@ -382,12 +383,23 @@ export interface SyncQrPayload {
   expires_at: string;
 }
 
+export interface SyncPairCodeTarget {
+  host: string;
+  port: number;
+  pairCode: string;
+  mdns?: string;
+}
+
 export interface SyncSessionStartResponse {
   active: boolean;
   mode?: 'pair' | 'session';
   host: string;
   mdns?: string;
   port: number;
+  pair_code?: string;
+  pair_code_display?: string;
+  pair_uri?: string;
+  attempts_left?: number;
   expires_at: string;
   ttl_seconds: number;
   qr_payload: SyncQrPayload;

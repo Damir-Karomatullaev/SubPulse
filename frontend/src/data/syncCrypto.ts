@@ -103,3 +103,62 @@ export async function decryptBundleEnvelope(
   }
   return parsed;
 }
+
+const PAIR_HKDF_INFO = 'subpulse-pair-v2';
+
+export function normalizePairCode(raw: string): string {
+  return raw.replace(/\D/g, '');
+}
+
+/**
+ * Generates an ephemeral ECDH P-256 keypair matching Python cryptography SECP256R1 uncompressed point.
+ */
+export async function generateEcdhP256KeyPair(): Promise<{
+  privateKey: CryptoKey;
+  publicKeyB64u: string;
+}> {
+  const pair = await crypto.subtle.generateKey(
+    { name: 'ECDH', namedCurve: 'P-256' },
+    true,
+    ['deriveBits']
+  );
+  const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
+  return {
+    privateKey: pair.privateKey,
+    publicKeyB64u: b64uEncode(rawPub),
+  };
+}
+
+/**
+ * Derives 32-byte AES-256-GCM pairing key using ECDH P-256 + HKDF-SHA256.
+ * Matches backend/app/sync.py derive_ecdh_pairing_key byte-for-byte.
+ */
+export async function deriveEcdhPairingKey(
+  privateKey: CryptoKey,
+  macPubB64u: string,
+  pairCode: string
+): Promise<Uint8Array> {
+  const macPubRaw = b64uDecode(macPubB64u);
+  const macPubKey = await crypto.subtle.importKey(
+    'raw',
+    toArrayBuffer(macPubRaw),
+    { name: 'ECDH', namedCurve: 'P-256' },
+    false,
+    []
+  );
+  const sharedBits = await crypto.subtle.deriveBits(
+    { name: 'ECDH', public: macPubKey },
+    privateKey,
+    256
+  );
+  const hkdfBase = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveBits']);
+  const enc = new TextEncoder();
+  const salt = enc.encode(normalizePairCode(pairCode));
+  const info = enc.encode(PAIR_HKDF_INFO);
+  const derived = await crypto.subtle.deriveBits(
+    { name: 'HKDF', hash: 'SHA-256', salt: toArrayBuffer(salt), info: toArrayBuffer(info) },
+    hkdfBase,
+    256
+  );
+  return new Uint8Array(derived);
+}

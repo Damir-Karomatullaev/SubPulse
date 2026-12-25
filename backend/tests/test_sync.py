@@ -544,3 +544,57 @@ def test_persistent_pairing_auto_sync_and_unpair_revocation(sync_env) -> None:
     assert client.patch("/api/sync/settings", json={"auto_sync_enabled": False}).json()["auto_sync_enabled"] is False
     assert client.get("/api/sync/status").json()["auto_sync_enabled"] is False
 
+
+def test_ecdh_six_digit_pairing_and_bruteforce_lockout(sync_env) -> None:
+    from app.sync import derive_ecdh_pairing_key, generate_ecdh_p256_keypair
+
+    client, _db_path = sync_env
+    start = client.post("/api/sync/pair/start", json={"ttl_seconds": 120, "start_listener": False}).json()
+    pair_code = start["pair_code"]
+    assert len(pair_code) == 6 and pair_code.isdigit()
+    assert start["pair_code_display"] == f"{pair_code[:3]}-{pair_code[3:]}"
+    assert start["pair_uri"].startswith("sp://") and start["pair_uri"].endswith(f"/{pair_code}")
+    assert start["attempts_left"] == 5
+
+    android_priv, android_pub_b64u = generate_ecdh_p256_keypair()
+
+    # 1. Complete valid ECDH pairing (code entered with dash!)
+    init_res = client.post(
+        "/api/sync/pair/init",
+        json={"pair_code": f"{pair_code[:3]}-{pair_code[3:]}", "client_pub": android_pub_b64u},
+    )
+    assert init_res.status_code == 200
+    init_body = init_res.json()
+    shared_key = derive_ecdh_pairing_key(android_priv, init_body["mac_pub"], pair_code)
+
+    pair_env = encrypt_json_envelope(
+        {"device_id": "android-ecdh-1", "device_name": "Galaxy S24"},
+        shared_key,
+    )
+    comp_res = client.post(
+        "/api/sync/pair/complete",
+        json=pair_env,
+        headers={"Authorization": f"Bearer {init_body['handshake_token']}"},
+    )
+    assert comp_res.status_code == 200
+    dec = decrypt_json_envelope(comp_res.json()["envelope"], shared_key)
+    assert dec["paired"] is True
+    assert dec["device_token"] and dec["device_key"]
+
+    # 2. Brute-force lockout test: 5 wrong codes burn the session completely
+    start2 = client.post("/api/sync/pair/start", json={"ttl_seconds": 120, "start_listener": False}).json()
+    real_code2 = start2["pair_code"]
+    wrong_code = "000000" if real_code2 != "000000" else "999999"
+    for i in range(4):
+        r = client.post("/api/sync/pair/init", json={"pair_code": wrong_code, "client_pub": android_pub_b64u})
+        assert r.status_code == 401
+        assert str(4 - i) in r.json()["detail"]
+    r5 = client.post("/api/sync/pair/init", json={"pair_code": wrong_code, "client_pub": android_pub_b64u})
+    assert r5.status_code == 429
+    # Even the REAL code is now rejected!
+    assert (
+        client.post("/api/sync/pair/init", json={"pair_code": real_code2, "client_pub": android_pub_b64u}).status_code
+        == 401
+    )
+
+

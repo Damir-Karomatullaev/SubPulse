@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useRef, useState } from 'react';
 import QRCode from 'qrcode';
 import {
   CheckCircle2,
+  Copy,
   Download,
   Loader2,
   Lock,
@@ -20,11 +21,10 @@ import { ApiError } from '../api/client';
 import { dataClient } from '../data';
 import { autoSyncController, formatRelativeSyncLabel, type AutoSyncSnapshot } from '../data/autoSync';
 import { clearMacPairing, getSavedMacPairing } from '../data/localSqlite/sqliteProvider';
-import { MobileQrScanner } from './MobileQrScanner';
+import { MobileQrScanner, type PairingScanResult } from './MobileQrScanner';
 import type {
   AndroidPairingInfo,
   SyncMergeStats,
-  SyncQrPayload,
   SyncSessionStartResponse,
   SyncStatusResponse,
   ToastItem,
@@ -182,10 +182,15 @@ export const SyncPanel: React.FC<SyncPanelProps> = ({ onNotify, onDataChanged })
     setBusySession(true);
     try {
       const started = await dataClient.startSyncSession(300);
-      const svg = await QRCode.toString(JSON.stringify(started.qr_payload), {
+      // Chunky, ultra-scannable QR encoding ONLY compact URI (sp://IP:port/123456)
+      const compactQrText =
+        started.pair_uri ||
+        `sp://${started.host}:${started.port}/${started.pair_code || ''}`;
+      const svg = await QRCode.toString(compactQrText, {
         type: 'svg',
-        margin: 1,
-        width: 196,
+        errorCorrectionLevel: 'M',
+        margin: 2,
+        width: 220,
         color: { dark: '#0B0D12', light: '#FFFFFF' },
       });
       setSession(started);
@@ -193,17 +198,28 @@ export const SyncPanel: React.FC<SyncPanelProps> = ({ onNotify, onDataChanged })
       await loadStatus();
       onNotify(
         'info',
-        'QR-код привязки готов (5 мин)',
-        'Отсканируйте его один раз на Android для постоянной автосинхронизации.'
+        'Код и QR-код привязки готовы (5 мин)',
+        started.pair_code_display
+          ? `Код: ${started.pair_code_display} · ${started.host}:${started.port}`
+          : 'Отсканируйте QR или введите 6-значный код на Android.'
       );
     } catch (err) {
       onNotify(
         'error',
-        'Не удалось создать QR-код',
+        'Не удалось создать код привязки',
         err instanceof ApiError ? err.message : 'Проверьте локальную сеть.'
       );
     } finally {
       setBusySession(false);
+    }
+  };
+
+  const handleCopyText = async (value: string, label: string) => {
+    try {
+      await navigator.clipboard.writeText(value);
+      onNotify('success', `${label} скопировано`, value);
+    } catch {
+      onNotify('error', 'Не удалось скопировать в буфер обмена');
     }
   };
 
@@ -237,10 +253,18 @@ export const SyncPanel: React.FC<SyncPanelProps> = ({ onNotify, onDataChanged })
     }
   };
 
-  const handleQrScanned = async (qrPayload: SyncQrPayload) => {
+  const handlePairingResult = async (result: PairingScanResult) => {
     setSyncingNow(true);
     try {
-      const stats = await dataClient.exchangeWithMacQr(qrPayload);
+      const stats =
+        result.kind === 'code'
+          ? await dataClient.pairWithCodeAndHost(
+              result.target.host,
+              result.target.port,
+              result.target.pairCode,
+              result.target.mdns
+            )
+          : await dataClient.exchangeWithMacQr(result.payload);
       autoSyncController.refreshPairingState();
       setPairing(getSavedMacPairing());
       onNotify('success', 'Привязано и синхронизировано!', summarizeStats(stats));
@@ -250,7 +274,7 @@ export const SyncPanel: React.FC<SyncPanelProps> = ({ onNotify, onDataChanged })
       onNotify(
         'error',
         'Не удалось привязаться к Mac',
-        err instanceof Error ? err.message : 'Проверьте Wi-Fi и срок действия QR.'
+        err instanceof Error ? err.message : 'Проверьте Wi-Fi и код привязки.'
       );
       throw err;
     } finally {
@@ -530,34 +554,71 @@ export const SyncPanel: React.FC<SyncPanelProps> = ({ onNotify, onDataChanged })
         </div>
       )}
 
-      {/* Active one-time QR pairing session on Mac */}
+      {/* Active one-time pairing session on Mac: Big 6-digit code + Chunky compact QR */}
       {!isAndroid && session && qrSvg && (
         <div className="mt-5 flex flex-col items-center gap-5 rounded-2xl border border-[#0A84FF]/25 bg-[#0A84FF]/[0.06] p-5 sm:flex-row sm:items-start">
           <div
-            className="shrink-0 overflow-hidden rounded-xl bg-white p-2 shadow-lg"
+            className="shrink-0 overflow-hidden rounded-xl bg-white p-2.5 shadow-lg"
             dangerouslySetInnerHTML={{ __html: qrSvg }}
           />
-          <div className="flex-1 space-y-2.5 text-center sm:text-left">
-            <div className="inline-flex items-center gap-2 rounded-full bg-[#30D158]/15 px-3 py-1 text-[11.5px] font-medium text-[#30D158]">
-              <Wifi className="h-3.5 w-3.5" />
-              Одноразовый QR · действует{' '}
-              <span className="tabular font-semibold">
-                {mm}:{ss}
-              </span>
+          <div className="flex-1 space-y-3 text-center sm:text-left">
+            <div className="flex flex-wrap items-center justify-center gap-2 sm:justify-start">
+              <div className="inline-flex items-center gap-2 rounded-full bg-[#30D158]/15 px-3 py-1 text-[11.5px] font-medium text-[#30D158]">
+                <Wifi className="h-3.5 w-3.5" />
+                Действует{' '}
+                <span className="tabular font-semibold">
+                  {mm}:{ss}
+                </span>
+              </div>
+              {typeof status?.session.attempts_left === 'number' && status.session.attempts_left > 0 && (
+                <span className="rounded-full bg-white/[0.06] px-2.5 py-1 text-[11px] text-white/60">
+                  Попыток: {status.session.attempts_left}
+                </span>
+              )}
             </div>
-            <p className="text-[13px] font-medium text-white">
-              На Android: Настройки → Привязать к Mac по QR
-            </p>
-            <p className="text-[12px] text-white/55">
-              Адрес:{' '}
-              <code className="rounded bg-black/35 px-1.5 py-0.5 text-white/85">
+
+            {/* Big readable 6-digit pairing code (works without camera!) */}
+            {session.pair_code_display && (
+              <div className="rounded-xl border border-white/10 bg-black/30 px-4 py-3">
+                <div className="text-[11px] uppercase tracking-wider text-white/45">
+                  Код привязки (введите на Android)
+                </div>
+                <div className="mt-1 flex flex-wrap items-center justify-center gap-3 sm:justify-start">
+                  <span className="tabular text-[32px] font-bold leading-none tracking-[0.14em] text-white">
+                    {session.pair_code_display}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => void handleCopyText(session.pair_code_display || '', 'Код')}
+                    className="macos-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium"
+                  >
+                    <Copy className="h-3.5 w-3.5" />
+                    Код
+                  </button>
+                  {session.pair_uri && (
+                    <button
+                      type="button"
+                      onClick={() => void handleCopyText(session.pair_uri || '', 'Ссылка')}
+                      className="macos-btn-secondary inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[11.5px] font-medium"
+                    >
+                      <Copy className="h-3.5 w-3.5" />
+                      Ссылка
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+
+            <p className="text-[12px] text-white/60">
+              Адрес Mac:{' '}
+              <code className="rounded bg-black/35 px-1.5 py-0.5 text-[12.5px] font-medium text-white/90">
                 {session.host}:{session.port}
               </code>
               {session.mdns && (
                 <>
                   {' '}
-                  · mDNS:{' '}
-                  <code className="rounded bg-black/35 px-1.5 py-0.5 text-white/85">
+                  ·{' '}
+                  <code className="rounded bg-black/35 px-1.5 py-0.5 text-white/75">
                     {session.mdns}
                   </code>
                 </>
@@ -566,9 +627,8 @@ export const SyncPanel: React.FC<SyncPanelProps> = ({ onNotify, onDataChanged })
             <div className="flex items-start gap-2 rounded-xl border border-white/[0.07] bg-black/25 px-3 py-2 text-left text-[11.5px] text-white/50">
               <ShieldCheck className="mt-0.5 h-3.5 w-3.5 shrink-0 text-[#64D2FF]" />
               <span>
-                После сканирования одноразовый токен сгорает, а телефон получает постоянный
-                ключ AES-256-GCM (на Mac хранится только SHA-256 хеш токена). Основной сервер
-                всегда остаётся на <code>127.0.0.1</code>.
+                В QR-коде только короткая ссылка <code>sp://IP:порт/код</code> — без ключей.
+                Общий AES-ключ вычисляется на лету через <strong>ECDH P-256 + HKDF-SHA256</strong>.
               </span>
             </div>
           </div>
@@ -643,8 +703,9 @@ export const SyncPanel: React.FC<SyncPanelProps> = ({ onNotify, onDataChanged })
 
       <MobileQrScanner
         open={scannerOpen}
+        defaultHostPort={pairing ? `${pairing.mac_host}:${pairing.port}` : ''}
         onClose={() => setScannerOpen(false)}
-        onScanned={handleQrScanned}
+        onResult={handlePairingResult}
       />
     </section>
   );

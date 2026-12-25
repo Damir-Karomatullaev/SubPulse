@@ -11,6 +11,7 @@ from app.sync import (
     DEFAULT_SESSION_TTL_SECONDS,
     SyncAuthError,
     SyncCryptoError,
+    SyncRateLimitError,
     delete_paired_device,
     export_snapshot_file,
     get_sync_state,
@@ -106,6 +107,31 @@ def start_pair_session(
         start_listener=req.start_listener,
         mode="pair",
     )
+
+
+class SyncPairInitRequest(BaseModel):
+    pair_code: str = Field(..., min_length=6, max_length=12)
+    client_pub: str = Field(..., min_length=20, max_length=256)
+
+
+@router.post("/pair/init")
+def init_pair_session(payload: SyncPairInitRequest) -> Dict[str, Any]:
+    try:
+        return sync_session_manager.handle_pair_init(
+            payload.pair_code, payload.client_pub
+        )
+    except SyncRateLimitError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS, detail=str(exc)
+        ) from exc
+    except SyncAuthError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_401_UNAUTHORIZED, detail=str(exc)
+        ) from exc
+    except SyncCryptoError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_400_BAD_REQUEST, detail=str(exc)
+        ) from exc
 
 
 @router.post("/pair/complete")

@@ -35,8 +35,11 @@ import {
   b64uDecode,
   b64uEncode,
   decryptBundleEnvelope,
+  deriveEcdhPairingKey,
   deriveKeyFromPassphrase,
   encryptBundleEnvelope,
+  generateEcdhP256KeyPair,
+  normalizePairCode,
 } from '../syncCrypto';
 import type {
   EncryptedEnvelope,
@@ -1409,6 +1412,122 @@ class LocalSqliteDataProvider {
     throw new SyncOfflineError(
       lastErr instanceof Error ? 'Mac недоступен в текущей сети Wi-Fi' : undefined
     );
+  }
+
+  async pairWithCodeAndHost(
+    host: string,
+    port: number,
+    pairCode: string,
+    mdns?: string
+  ): Promise<SyncMergeStats> {
+    const cleanCode = normalizePairCode(pairCode);
+    if (cleanCode.length !== 6) {
+      throw new Error('Введите 6-значный код привязки (например, 482-915).');
+    }
+    const hosts = [host.trim(), (mdns || '').trim()].filter(Boolean);
+    if (hosts.length === 0 || !Number.isFinite(port) || port <= 0) {
+      throw new Error('Укажите корректный адрес Mac (например, 192.168.1.42:47821).');
+    }
+
+    const conn = await this.ensureDb();
+    const localBundle = await this.exportBundleInternal(conn);
+    const { privateKey, publicKeyB64u } = await generateEcdhP256KeyPair();
+
+    // Step 1: ECDH P-256 handshake authenticated by 6-digit code (brute-force limited on Mac)
+    const { resp: initResp, host: reachedHost } = await this.tryEndpoints(
+      hosts,
+      port,
+      '/api/sync/pair/init',
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          pair_code: cleanCode,
+          client_pub: publicKeyB64u,
+        }),
+      }
+    );
+    if (!initResp.ok) {
+      let detail = `HTTP ${initResp.status}`;
+      try {
+        const errJson = (await initResp.json()) as { detail?: string };
+        if (errJson.detail) detail = errJson.detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(detail);
+    }
+    const initData = (await initResp.json()) as {
+      mac_pub: string;
+      handshake_token: string;
+      mac_device_id: string;
+      mac_name: string;
+      mac_mdns: string;
+    };
+
+    const sessionKey = await deriveEcdhPairingKey(privateKey, initData.mac_pub, cleanCode);
+
+    // Step 2: Encrypted credential exchange + initial data merge
+    const pairRequest = {
+      device_id: localBundle.device_id,
+      device_name: localBundle.device_name || 'Android',
+      bundle: localBundle,
+    };
+    const envelope = await encryptBundleEnvelope(pairRequest as unknown as SyncBundle, sessionKey);
+    const compResp = await fetchWithTimeout(
+      `http://${reachedHost}:${port}/api/sync/pair/complete`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Authorization: `Bearer ${initData.handshake_token}`,
+        },
+        body: JSON.stringify(envelope),
+      },
+      6000
+    );
+    if (!compResp.ok) {
+      let detail = `HTTP ${compResp.status}`;
+      try {
+        const errJson = (await compResp.json()) as { detail?: string };
+        if (errJson.detail) detail = errJson.detail;
+      } catch {
+        // ignore
+      }
+      throw new Error(`Не удалось завершить привязку: ${detail}`);
+    }
+    const body = (await compResp.json()) as {
+      ok: boolean;
+      synced_at?: string;
+      envelope: EncryptedEnvelope;
+    };
+    const pairRes = (await decryptBundleEnvelope(body.envelope, sessionKey)) as unknown as {
+      paired: boolean;
+      device_token: string;
+      device_key: string;
+      mac_device_id: string;
+      mac_name: string;
+      mac_host: string;
+      mac_mdns: string;
+      port: number;
+      bundle: SyncBundle;
+    };
+    const syncedAt = body.synced_at || utcNowIsoMs();
+    saveMacPairing({
+      mac_device_id: pairRes.mac_device_id || initData.mac_device_id,
+      mac_name: pairRes.mac_name || initData.mac_name || 'Mac',
+      mac_host: reachedHost || pairRes.mac_host || host,
+      mac_mdns: pairRes.mac_mdns || initData.mac_mdns || '',
+      port: pairRes.port || port,
+      device_token: pairRes.device_token,
+      device_key: pairRes.device_key,
+      paired_at: syncedAt,
+      last_sync_at: syncedAt,
+    });
+    const localState = await this.readStoreState(conn);
+    const merged = mergeSyncBundle(localState, pairRes.bundle);
+    await this.applyMergedState(conn, merged.next, merged.peerId, merged.peerName);
+    return merged.stats;
   }
 
   async exchangeWithMacQr(qrPayload: SyncQrPayload): Promise<SyncMergeStats> {
